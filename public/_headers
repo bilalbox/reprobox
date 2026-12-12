@@ -1,0 +1,5 @@
+# COOP/COEP for SharedArrayBuffer — uncomment the block below when required.
+#
+# /*
+#   Cross-Origin-Opener-Policy: same-origin
+#   Cross-Origin-Embedder-Policy: require-corp

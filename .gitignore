@@ -1,0 +1,11 @@
+.env
+.env.*
+evidence/
+*.key
+*.pem
+__pycache__/
+node_modules/
+dist/
+.cloudflare/
+.wrangler/
+guest/out/

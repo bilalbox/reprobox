@@ -1,0 +1,24 @@
+FROM debian:stable-slim AS builder
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    bc bison build-essential ca-certificates curl flex \
+    libelf-dev libssl-dev xz-utils \
+    && rm -rf /var/lib/apt/lists/*
+
+ARG KERNEL_VERSION=6.12.11
+WORKDIR /build
+RUN curl -fsSL "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${KERNEL_VERSION}.tar.xz" -o linux.tar.xz \
+    && tar -xf linux.tar.xz \
+    && mv "linux-${KERNEL_VERSION}" linux
+
+WORKDIR /build/linux
+COPY kernel.config /build/kernel.config
+
+RUN make ARCH=x86_64 allnoconfig \
+    && ./scripts/kconfig/merge_config.sh -m .config /build/kernel.config \
+    && make ARCH=x86_64 olddefconfig \
+    && make ARCH=x86_64 -j"$(nproc)" bzImage
+
+FROM scratch AS export
+COPY --from=builder /build/linux/arch/x86/boot/bzImage /bzImage

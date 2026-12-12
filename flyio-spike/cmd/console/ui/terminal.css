@@ -1,0 +1,7 @@
+:root { color-scheme: dark; font: 1rem system-ui; background: #15191d; color: #eef1f2; }
+main { max-width: 52rem; margin-inline: auto; padding: 1rem; }
+h2 { font-size: 1.125rem; }
+pre { min-height: 16rem; max-height: 50vh; padding: 1rem; overflow: auto; background: #0d1115; white-space: pre-wrap; }
+form { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+input { font: inherit; flex: 1 1 16rem; }
+button { font: inherit; }

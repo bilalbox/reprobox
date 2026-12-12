@@ -1,0 +1,36 @@
+FROM rust:slim AS v64-builder
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    clang \
+    curl \
+    default-jre-headless \
+    git \
+    make \
+    python3 \
+    unzip \
+    wget \
+    xz-utils \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL "https://nodejs.org/dist/v24.24.0/node-v24.24.0-linux-x64.tar.xz" \
+       | tar -xJ -C /usr/local --strip-components=1
+
+RUN rustup target add wasm32-unknown-unknown
+
+ARG V64_BRANCH=master
+WORKDIR /src
+RUN git clone --depth 1 --branch "${V64_BRANCH}" https://github.com/speedyHKjournalist/v64.git v64
+
+WORKDIR /src/v64
+ENV HOST_CC=clang CC_HOST=clang
+RUN make build/libv86.mjs build/v86.wasm
+RUN make build/v86-bochs-vga.js
+
+FROM scratch AS export
+COPY --from=v64-builder /src/v64/build/libv86.mjs /libv86.mjs
+COPY --from=v64-builder /src/v64/build/v86.wasm /v86.wasm
+COPY --from=v64-builder /src/v64/build/v86-bochs-vga.js /v86-bochs-vga.js
+COPY --from=v64-builder /src/v64/v86.d.ts /v86.d.ts
+COPY --from=v64-builder /src/v64/bios/seabios.bin /bios/seabios.bin
+COPY --from=v64-builder /src/v64/bios/vgabios.bin /bios/vgabios.bin
