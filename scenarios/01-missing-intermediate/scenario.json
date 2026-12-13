@@ -1,0 +1,44 @@
+{
+  "id": "01-missing-intermediate",
+  "order": 1,
+  "title": "Missing Intermediate",
+  "track": "tls",
+  "difficulty": "beginner",
+  "teaser": "Strict TLS verification fails even though the root CA is trusted.",
+  "mission": "From client, running `curl --cacert /opt/lab/certs/ca.crt https://lab.local/flag` fails certificate verification even though the Lab Root CA is trusted. Diagnose the TLS handshake, fix Nginx's certificate configuration without bypassing verification (`-k`), and retrieve the flag.",
+  "flagFormat": "FLAG{...}",
+  "flagSha256": "2943ff83c119c81a38c12a743bea4c980505d2e9f3ec987a510de298de869ad6",
+  "defaultNodeId": "client",
+  "nodes": [
+    {
+      "id": "client",
+      "label": "client",
+      "role": "linux",
+      "ip": "10.0.1.1/24",
+      "vlanId": 1,
+      "uploads": [
+        { "asset": "setup-client.sh", "destPath": "/tmp/challenge/setup-client.sh" }
+      ],
+      "setupCommands": ["sh /tmp/challenge/setup-client.sh"]
+    },
+    {
+      "id": "nginx",
+      "label": "nginx",
+      "role": "nginx",
+      "ip": "10.0.1.2/24",
+      "vlanId": 1,
+      "uploads": [
+        { "asset": "setup-nginx.sh", "destPath": "/tmp/challenge/setup-nginx.sh" }
+      ],
+      "setupCommands": ["sh /tmp/challenge/setup-nginx.sh"]
+    }
+  ],
+  "links": [
+    { "from": "client", "to": "nginx", "label": "VLAN 1 · 10.0.1.0/24" }
+  ],
+  "hints": [
+    "Run `openssl s_client -connect lab.local:443 -servername lab.local -showcerts` from `client` and count how many certificates the server actually sends.",
+    "Check `/etc/nginx/certs/` on the `nginx` node. The leaf cert was signed by `inter-ca.crt`, not directly by `ca.crt`."
+  ],
+  "walkthrough": "Nginx is only serving the leaf certificate (`/etc/nginx/certs/server.crt`), omitting the intermediate CA (`/etc/nginx/certs/inter-ca.crt`). Build a fullchain bundle on `nginx` (`cat /etc/nginx/certs/server.crt /etc/nginx/certs/inter-ca.crt > /etc/nginx/certs/fullchain.crt`), point `ssl_certificate` in `/etc/nginx/nginx.conf` to `fullchain.crt`, run `nginx -s reload`, then run `curl --cacert /opt/lab/certs/ca.crt https://lab.local/flag` from `client`."
+}

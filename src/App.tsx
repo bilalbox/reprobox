@@ -1,8 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useEdgesState, useNodesState } from "@xyflow/react";
+import { ChallengeWorkspace } from "./components/ChallengeWorkspace.tsx";
 import { FlexCanvas } from "./components/FlexCanvas.tsx";
 import { PacketInspector, type TapFilter } from "./components/PacketInspector.tsx";
 import { TerminalPane } from "./components/TerminalPane.tsx";
+import {
+  CHALLENGES,
+  loadSolvedIds,
+  markChallengeSolved,
+} from "./challenges/loader.ts";
+import type { ResolvedChallengeScenario } from "./challenges/types.ts";
 import {
   FLEX_NODE_TEMPLATES,
   type FlexFlowEdge,
@@ -83,6 +90,20 @@ export default function App() {
   const nextNodeNumRef = useRef(1);
   const nextSwitchNumRef = useRef(1);
   const nextP2pVlanRef = useRef(100);
+
+  const [mode, setMode] = useState<"challenges" | "sandbox">("challenges");
+  const [activeChallengeId, setActiveChallengeId] = useState<string | null>(null);
+  const [challengeProvisionState, setChallengeProvisionState] = useState<
+    "idle" | "booting" | "uploading" | "configuring" | "ready" | "error"
+  >("idle");
+  const [challengeProvisionDetail, setChallengeProvisionDetail] = useState("");
+  const [solvedIds, setSolvedIds] = useState<Set<string>>(() => loadSolvedIds());
+
+  const challengeRunIdRef = useRef(0);
+  const nodeReadyResolversRef = useRef<Map<string, () => void>>(new Map());
+  const challengeUploadResolversRef = useRef<
+    Map<string, { resolve: () => void; reject: (err: Error) => void }>
+  >(new Map());
 
   useEffect(() => {
     const onOnline = () => setOnline(true);
@@ -238,6 +259,11 @@ export default function App() {
             n.id === msg.nodeId ? { ...n, status: "ready", bootMs: msg.bootMs } : n,
           ),
         );
+        const readyResolver = nodeReadyResolversRef.current.get(msg.nodeId);
+        if (readyResolver) {
+          nodeReadyResolversRef.current.delete(msg.nodeId);
+          readyResolver();
+        }
         const queued = pendingCommandsRef.current.get(msg.nodeId);
         if (queued && queued.length > 0) {
           pendingCommandsRef.current.delete(msg.nodeId);
@@ -283,6 +309,12 @@ export default function App() {
           },
         }));
       } else if (msg.type === "upload-done") {
+        const challengeUpload = challengeUploadResolversRef.current.get(msg.transferId);
+        if (challengeUpload) {
+          challengeUploadResolversRef.current.delete(msg.transferId);
+          challengeUpload.resolve();
+          return;
+        }
         const pending = uploadPendingRef.current[msg.nodeId];
         if (!pending || pending.transferId !== msg.transferId) return;
         delete uploadPendingRef.current[msg.nodeId];
@@ -295,6 +327,12 @@ export default function App() {
           },
         }));
       } else if (msg.type === "upload-error") {
+        const challengeUpload = challengeUploadResolversRef.current.get(msg.transferId);
+        if (challengeUpload) {
+          challengeUploadResolversRef.current.delete(msg.transferId);
+          challengeUpload.reject(new Error(msg.message));
+          return;
+        }
         const pending = uploadPendingRef.current[msg.nodeId];
         if (pending && pending.transferId !== msg.transferId) return;
         delete uploadPendingRef.current[msg.nodeId];
@@ -351,6 +389,189 @@ export default function App() {
   }, [activeNodeId, nodes]);
 
   const activeNode = nodes.find((n) => n.id === activeNodeId) ?? null;
+
+  const teardownAllNodes = useCallback(() => {
+    challengeRunIdRef.current++;
+    for (const pending of challengeUploadResolversRef.current.values()) {
+      pending.reject(new Error("Lab reset"));
+    }
+    challengeUploadResolversRef.current.clear();
+    nodeReadyResolversRef.current.clear();
+
+    for (const [id, worker] of vmWorkersRef.current.entries()) {
+      worker.postMessage({ type: "stop" });
+      worker.terminate();
+      switchWorkerRef.current?.postMessage({ type: "detach-port", portId: id });
+    }
+    vmWorkersRef.current.clear();
+    vmStatusRef.current.clear();
+    pendingCommandsRef.current.clear();
+    pendingSerialRef.current.clear();
+    uploadPendingRef.current = {};
+
+    setUploadByNode({});
+    setNodes([]);
+    setFlexLayoutNodes([]);
+    setFlexEdges([]);
+    setFlexInterfaces({});
+    setActiveNodeId(null);
+    setConnectSourceId(null);
+    setSelectedEdgeId(null);
+    setPackets([]);
+    switchWorkerRef.current?.postMessage({ type: "clear-capture" });
+  }, []);
+
+  const startChallenge = useCallback(
+    async (challenge: ResolvedChallengeScenario) => {
+      teardownAllNodes();
+      const runId = challengeRunIdRef.current;
+
+      setActiveChallengeId(challenge.id);
+      setChallengeProvisionState("booting");
+      setChallengeProvisionDetail(`Booting ${challenge.nodes.length} node(s)...`);
+      setActiveNodeId(challenge.defaultNodeId);
+
+      const waitForNodeReady = (nodeId: string) =>
+        new Promise<void>((resolve) => {
+          if (vmStatusRef.current.get(nodeId) === "ready") {
+            resolve();
+            return;
+          }
+          nodeReadyResolversRef.current.set(nodeId, resolve);
+        });
+
+      const uploadChallengeAsset = async (
+        nodeId: string,
+        assetName: string,
+        destPath: string,
+      ) => {
+        const url = challenge.assetUrls[assetName];
+        if (!url) {
+          throw new Error(`Missing bundled asset "${assetName}" for ${challenge.id}`);
+        }
+        const res = await fetch(url);
+        if (!res.ok) {
+          throw new Error(`Failed to fetch asset ${assetName}: HTTP ${res.status}`);
+        }
+        const buffer = await res.arrayBuffer();
+        const worker = vmWorkersRef.current.get(nodeId);
+        if (!worker) {
+          throw new Error(`Worker for node ${nodeId} is not available`);
+        }
+
+        const transferId = `chg-${runId}-${nodeId}-${assetName}-${Date.now()}`;
+        await new Promise<void>((resolve, reject) => {
+          challengeUploadResolversRef.current.set(transferId, { resolve, reject });
+          worker.postMessage(
+            { type: "upload-file", transferId, path: destPath, data: buffer },
+            [buffer],
+          );
+        });
+      };
+
+      const readyPromises = challenge.nodes.map((nodeSpec) => {
+        const readyPromise = waitForNodeReady(nodeSpec.id);
+        const ipCmd =
+          nodeSpec.vlanId === 1
+            ? `ip addr replace ${nodeSpec.ip} dev eth0 && ip link set eth0 up`
+            : `ip link add link eth0 name eth0.${nodeSpec.vlanId} type vlan id ${nodeSpec.vlanId} 2>/dev/null || true; ip link set eth0.${nodeSpec.vlanId} up && ip addr replace ${nodeSpec.ip} dev eth0.${nodeSpec.vlanId}`;
+
+        bootConfiguredNode({
+          id: nodeSpec.id,
+          ip: nodeSpec.ip,
+          initCommands: [ipCmd],
+          impairment: { linkUp: true, ...nodeSpec.impairment },
+        });
+        return { nodeSpec, readyPromise };
+      });
+
+      try {
+        await Promise.all(
+          readyPromises.map(async ({ nodeSpec, readyPromise }) => {
+            await readyPromise;
+            if (challengeRunIdRef.current !== runId) return;
+
+            // Give guest init a brief beat before pushing uart3 uploads & setup commands
+            await new Promise((r) => setTimeout(r, 300));
+            if (challengeRunIdRef.current !== runId) return;
+
+            const uploads = nodeSpec.uploads ?? [];
+            if (uploads.length > 0) {
+              setChallengeProvisionState("uploading");
+              for (const u of uploads) {
+                if (challengeRunIdRef.current !== runId) return;
+                setChallengeProvisionDetail(`Uploading ${u.asset} → ${nodeSpec.id}...`);
+                await uploadChallengeAsset(nodeSpec.id, u.asset, u.destPath);
+              }
+            }
+
+            if (challengeRunIdRef.current !== runId) return;
+            const setupCmds = nodeSpec.setupCommands ?? [];
+            if (setupCmds.length > 0) {
+              setChallengeProvisionState("configuring");
+              setChallengeProvisionDetail(`Configuring ${nodeSpec.id}...`);
+              vmWorkersRef.current.get(nodeSpec.id)?.postMessage({
+                type: "serial0-input",
+                data: `${setupCmds.join(" && ")} && clear\n`,
+              });
+            } else {
+              vmWorkersRef.current.get(nodeSpec.id)?.postMessage({
+                type: "serial0-input",
+                data: `clear\n`,
+              });
+            }
+          }),
+        );
+
+        if (challengeRunIdRef.current === runId) {
+          setChallengeProvisionState("ready");
+          setChallengeProvisionDetail("");
+        }
+      } catch (err) {
+        if (challengeRunIdRef.current === runId) {
+          setChallengeProvisionState("error");
+          setChallengeProvisionDetail(
+            err instanceof Error ? err.message : String(err),
+          );
+        }
+      }
+    },
+    [bootConfiguredNode, teardownAllNodes],
+  );
+
+  const exitChallenge = useCallback(() => {
+    teardownAllNodes();
+    setActiveChallengeId(null);
+    setChallengeProvisionState("idle");
+    setChallengeProvisionDetail("");
+  }, [teardownAllNodes]);
+
+  const activeChallenge = useMemo(
+    () => CHALLENGES.find((c) => c.id === activeChallengeId) ?? null,
+    [activeChallengeId],
+  );
+
+  const resetChallenge = useCallback(() => {
+    if (activeChallenge) {
+      void startChallenge(activeChallenge);
+    }
+  }, [activeChallenge, startChallenge]);
+
+  const handleSwitchMode = useCallback(
+    (nextMode: "challenges" | "sandbox") => {
+      if (nextMode === mode) return;
+      teardownAllNodes();
+      setActiveChallengeId(null);
+      setChallengeProvisionState("idle");
+      setChallengeProvisionDetail("");
+      setMode(nextMode);
+    },
+    [mode, teardownAllNodes],
+  );
+
+  const handleSolveChallenge = useCallback((challengeId: string) => {
+    setSolvedIds(markChallengeSolved(challengeId));
+  }, []);
 
   const onPickUploadFile = useCallback((nodeId: string, file: File) => {
     if (file.size > MAX_UPLOAD_BYTES) {
@@ -885,18 +1106,67 @@ export default function App() {
         </div>
 
         <div className="controls">
-          <button
-            type="button"
-            className="btn-secondary"
-            disabled={!activeNode}
-            onClick={resetActiveNode}
-          >
-            Reset Snapshot
-          </button>
+          <div className="mode-toggle" role="tablist" aria-label="Workspace mode">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === "challenges"}
+              className={`mode-btn ${mode === "challenges" ? "active" : ""}`}
+              onClick={() => handleSwitchMode("challenges")}
+            >
+              Challenges
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === "sandbox"}
+              className={`mode-btn ${mode === "sandbox" ? "active" : ""}`}
+              onClick={() => handleSwitchMode("sandbox")}
+            >
+              Sandbox
+            </button>
+          </div>
+          {mode === "sandbox" && (
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={!activeNode}
+              onClick={resetActiveNode}
+            >
+              Reset Snapshot
+            </button>
+          )}
         </div>
       </header>
 
-      <div className="flex-workspace">
+      {mode === "challenges" ? (
+        <ChallengeWorkspace
+          challenges={CHALLENGES}
+          activeChallenge={activeChallenge}
+          solvedIds={solvedIds}
+          opfsReady={opfsState.status === "ready"}
+          nodes={nodes}
+          activeNodeId={activeNodeId}
+          provisionState={challengeProvisionState}
+          provisionDetail={challengeProvisionDetail}
+          packets={packets}
+          keylogCount={keylogCount}
+          onSelectChallenge={(c) => void startChallenge(c)}
+          onExitChallenge={exitChallenge}
+          onResetChallenge={resetChallenge}
+          onSelectNode={(id) => setActiveNodeId(id)}
+          onSolved={handleSolveChallenge}
+          onRegisterWriter={registerWriter}
+          onTerminalInput={handleTerminalInput}
+          onExportPcapng={() =>
+            switchWorkerRef.current?.postMessage({ type: "export-pcapng" })
+          }
+          onClearCapture={() =>
+            switchWorkerRef.current?.postMessage({ type: "clear-capture" })
+          }
+        />
+      ) : (
+        <div className="flex-workspace">
         <div className="flex-main">
           <FlexCanvas
             nodes={flexRenderNodes}
@@ -989,6 +1259,7 @@ export default function App() {
           }
         />
       </div>
+      )}
     </div>
   );
 }

@@ -1,0 +1,32 @@
+{
+  "id": "03-jvm-memory-leak",
+  "order": 3,
+  "title": "The Growing Heap",
+  "track": "jvm",
+  "difficulty": "beginner",
+  "teaser": "A Java billing service steadily consumes heap memory until GC thrashes.",
+  "mission": "A Java billing service is running on `app` (`-Xmx96m`) and its memory usage is climbing steadily. Use JDK diagnostic tools (`jps`, `jstat`, `jcmd`) to identify the simple class name of the custom application object leaking heap memory, and submit it as `FLAG{ClassName}`.",
+  "flagFormat": "FLAG{ClassName}",
+  "flagSha256": "ed3a2602b64f2a88fb33cb81f8ddd47ebcc418027b076ab68ebb79330c42196b",
+  "defaultNodeId": "app",
+  "nodes": [
+    {
+      "id": "app",
+      "label": "app",
+      "role": "jvm",
+      "ip": "10.0.1.1/24",
+      "vlanId": 1,
+      "uploads": [
+        { "asset": "billing-service.jar", "destPath": "/tmp/challenge/billing-service.jar" },
+        { "asset": "setup-app.sh", "destPath": "/tmp/challenge/setup-app.sh" }
+      ],
+      "setupCommands": ["sh /tmp/challenge/setup-app.sh"]
+    }
+  ],
+  "links": [],
+  "hints": [
+    "Find the Java PID with `jps -l` and watch Old-Gen occupancy climb with `jstat -gcutil <pid> 1000`.",
+    "Run `jcmd <pid> GC.class_histogram | head -n 20` to see which `[B` (byte[]) and `com.reprobox.leak.*` class instances are accumulating."
+  ],
+  "walkthrough": "Run `jps -l` to get the PID of `billing-service.jar`, observe Old-Gen climbing in `jstat -gcutil <pid> 1000`, then inspect live objects with `jcmd <pid> GC.class_histogram | head -n 20`. Alongside `[B` (64 KB arrays), `com.reprobox.leak.InvoiceCacheEntry` grows steadily. Submit `FLAG{InvoiceCacheEntry}`."
+}

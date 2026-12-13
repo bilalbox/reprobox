@@ -1,0 +1,44 @@
+{
+  "id": "02-pmtud-blackhole",
+  "order": 2,
+  "title": "PMTUD Blackhole",
+  "track": "networking",
+  "difficulty": "intermediate",
+  "teaser": "Tiny health checks succeed immediately, but larger responses hang forever.",
+  "mission": "`curl http://10.0.1.2/health` returns `200 ok` immediately, yet `curl http://10.0.1.2/flag` stalls and never completes. You only have shell access to `client`. Diagnose the packet-level failure and retrieve the flag.",
+  "flagFormat": "FLAG{...}",
+  "flagSha256": "1ececbfa2fb3333e0525cad9cc0103b9dfe9556572174e13ab5e832d514d87a5",
+  "defaultNodeId": "client",
+  "nodes": [
+    {
+      "id": "client",
+      "label": "client",
+      "role": "linux",
+      "ip": "10.0.1.1/24",
+      "vlanId": 1,
+      "impairment": { "linkUp": true, "mtuClamp": 1200 },
+      "setupCommands": []
+    },
+    {
+      "id": "server",
+      "label": "server",
+      "role": "nginx",
+      "ip": "10.0.1.2/24",
+      "vlanId": 1,
+      "terminalLocked": true,
+      "impairment": { "linkUp": true, "mtuClamp": 1200 },
+      "uploads": [
+        { "asset": "setup-server.sh", "destPath": "/tmp/challenge/setup-server.sh" }
+      ],
+      "setupCommands": ["sh /tmp/challenge/setup-server.sh"]
+    }
+  ],
+  "links": [
+    { "from": "client", "to": "server", "label": "VLAN 1 · 10.0.1.0/24" }
+  ],
+  "hints": [
+    "Open the Packets drawer or run `tcpdump -ni eth0 host 10.0.1.2` while curling `/flag`. Notice the handshake succeeds, then large packets never arrive.",
+    "Probe the path MTU with `ping -M do -s 1400 10.0.1.2` vs smaller payload sizes (note ICMP overhead is 28 bytes). Lowering `eth0` MTU on `client` advertises a smaller TCP MSS."
+  ],
+  "walkthrough": "The L2 link silently drops frames whose IP payload exceeds 1200 bytes without sending ICMP Fragmentation Needed (a PMTUD blackhole). Probe with `ping -M do -s 1172 10.0.1.2` (succeeds) vs `-s 1173` (drops). Fix it on `client` with `ip link set dev eth0 mtu 1200`, then `curl http://10.0.1.2/flag | tail -n 5`."
+}
