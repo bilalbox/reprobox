@@ -22,7 +22,10 @@ export default {
     const headers = new Headers();
     object.writeHttpMetadata(headers);
     headers.set("etag", object.httpEtag);
-    headers.set("cache-control", "public, max-age=31536000, immutable");
+    // R2 keys are overwritten in place on each release, so every response must
+    // be revalidated (the ETag makes that cheap). A digest query string on the
+    // request does not make the underlying object immutable.
+    headers.set("cache-control", "no-cache");
     headers.set("accept-ranges", "bytes");
 
     const isPartial =

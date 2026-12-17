@@ -8,6 +8,16 @@ export interface ChallengeAssetUpload {
   destPath: string;
 }
 
+/**
+ * Non-destructive check that a node reached its intended starting condition.
+ * Polled inside the guest after setup until it passes or `deadlineMs` ends.
+ * Never checks learner success criteria (for example, a TLS chain that is
+ * meant to be broken is not validated).
+ */
+export type ChallengeReadinessProbe =
+  | { kind: "tcp-listen"; port: number; deadlineMs?: number }
+  | { kind: "http"; url: string; expectBody: string; deadlineMs?: number };
+
 export interface ChallengeNodeSpec {
   id: string;
   label: string;
@@ -18,6 +28,7 @@ export interface ChallengeNodeSpec {
   impairment?: Partial<LinkImpairment>;
   uploads?: ChallengeAssetUpload[];
   setupCommands?: string[];
+  readiness?: ChallengeReadinessProbe;
 }
 
 export interface ChallengeLinkSpec {

@@ -20,7 +20,8 @@
         { "asset": "billing-service.jar", "destPath": "/tmp/challenge/billing-service.jar" },
         { "asset": "setup-app.sh", "destPath": "/tmp/challenge/setup-app.sh" }
       ],
-      "setupCommands": ["sh /tmp/challenge/setup-app.sh"]
+      "setupCommands": ["sh /tmp/challenge/setup-app.sh"],
+      "readiness": { "kind": "http", "url": "http://127.0.0.1:8080/health", "expectBody": "ok", "deadlineMs": 120000 }
     }
   ],
   "links": [],

@@ -11,6 +11,12 @@ import {
 } from "./challenges/loader.ts";
 import type { ResolvedChallengeScenario } from "./challenges/types.ts";
 import {
+  ProvisionCanceled,
+  provisionRun,
+  type NodeChannel,
+  type ProvisionPhase,
+} from "./challenges/provision.ts";
+import {
   FLEX_NODE_TEMPLATES,
   type FlexFlowEdge,
   type FlexFlowNode,
@@ -18,9 +24,24 @@ import {
   type NodeInterfaceAssignment,
   type NodeUploadStatus,
 } from "./flex/types.ts";
+import {
+  GuestCommandQueue,
+  buildResetCommands,
+  canResetNode,
+  renderInterfaceCommand,
+  renderInterfaceRemoval,
+} from "./flex/interfaces.ts";
+import {
+  planDirectLink,
+  planSwitchMember,
+  planSwitchVlan,
+  type SegmentAssignment,
+  type TopologySnapshot,
+} from "./flex/segments.ts";
 import type { PacketSummary } from "./lib/packet-dissector.ts";
 import { MAX_UPLOAD_BYTES } from "./lib/upload-frame.ts";
-import type { LinkImpairment, SwitchEvent } from "./workers/l2-switch.ts";
+import { confirmWorkspaceExit } from "./lib/workspace-exit.ts";
+import type { LinkImpairment, SwitchEvent, SwitchRequest } from "./workers/l2-switch.ts";
 import type { OpfsStoreEvent } from "./workers/opfs-store.ts";
 import type { NodeTelemetry, VmNodeEvent } from "./workers/vm-node.ts";
 
@@ -35,6 +56,11 @@ interface ManagedNode {
 }
 
 interface BootNodeSpec {
+  waitForUpload?: boolean;
+  /** Challenge runs: guest acknowledgment id for the bootstrap line. */
+  ackId?: string;
+  /** Receives this worker's events and faults (worker errors arrive as `error`). */
+  onEvent?: (ev: VmNodeEvent) => void;
   id: string;
   ip: string;
   initCommands: string[];
@@ -84,12 +110,23 @@ export default function App() {
   const switchWorkerRef = useRef<Worker | null>(null);
   const vmWorkersRef = useRef<Map<string, Worker>>(new Map());
   const vmStatusRef = useRef<Map<string, "booting" | "ready" | "error">>(new Map());
-  const pendingCommandsRef = useRef<Map<string, string[]>>(new Map());
+  // Guest shell commands held while a node boots or restores; drained on ready.
+  const commandQueueRef = useRef<GuestCommandQueue | null>(null);
+  commandQueueRef.current ??= new GuestCommandQueue(
+    (nodeId) => vmStatusRef.current.get(nodeId) === "ready" && vmWorkersRef.current.has(nodeId),
+    (nodeId, data) =>
+      vmWorkersRef.current.get(nodeId)?.postMessage({ type: "serial0-input", data }),
+  );
   const termWritersRef = useRef<Map<string, (data: Uint8Array) => void>>(new Map());
   const pendingSerialRef = useRef<Map<string, Uint8Array[]>>(new Map());
   const nextNodeNumRef = useRef(1);
   const nextSwitchNumRef = useRef(1);
-  const nextP2pVlanRef = useRef(100);
+  // Segment allocations made in handlers whose state updates have not rendered yet.
+  const pendingSegmentsRef = useRef<{
+    switchVlans: number[];
+    interfaces: Record<string, SegmentAssignment[]>;
+  }>({ switchVlans: [], interfaces: {} });
+  const [topologyError, setTopologyError] = useState<string | null>(null);
 
   const [mode, setMode] = useState<"challenges" | "sandbox">("challenges");
   const [activeChallengeId, setActiveChallengeId] = useState<string | null>(null);
@@ -100,10 +137,8 @@ export default function App() {
   const [solvedIds, setSolvedIds] = useState<Set<string>>(() => loadSolvedIds());
 
   const challengeRunIdRef = useRef(0);
-  const nodeReadyResolversRef = useRef<Map<string, () => void>>(new Map());
-  const challengeUploadResolversRef = useRef<
-    Map<string, { resolve: () => void; reject: (err: Error) => void }>
-  >(new Map());
+  /** Cancels the in-flight challenge run's waits, fetches and timers. */
+  const challengeAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     const onOnline = () => setOnline(true);
@@ -156,6 +191,7 @@ export default function App() {
         setKeylogCount(msg.keylogCount);
       } else if (msg.type === "capture-cleared") {
         setPackets([]);
+        setKeylogCount(0);
       } else if (msg.type === "pcapng-ready") {
         const blob = new Blob([msg.buffer], { type: "application/octet-stream" });
         const url = URL.createObjectURL(blob);
@@ -202,21 +238,50 @@ export default function App() {
     };
   }, []);
 
-  const sendOrQueueCommand = useCallback((nodeId: string, cmd: string) => {
-    const status = vmStatusRef.current.get(nodeId);
-    const worker = vmWorkersRef.current.get(nodeId);
-    if (status === "ready" && worker) {
-      worker.postMessage({ type: "serial0-input", data: `${cmd}\n` });
-    } else {
-      const q = pendingCommandsRef.current.get(nodeId) ?? [];
-      q.push(cmd);
-      pendingCommandsRef.current.set(nodeId, q);
+  useEffect(() => {
+    // Committed state now includes every allocation made before this render.
+    pendingSegmentsRef.current = { switchVlans: [], interfaces: {} };
+  }, [flexLayoutNodes, flexEdges, flexInterfaces]);
+
+  const topologySnapshot = useCallback((): TopologySnapshot => {
+    const pending = pendingSegmentsRef.current;
+    const interfaces: Record<string, SegmentAssignment[]> = {};
+    for (const [id, list] of Object.entries(flexInterfaces)) interfaces[id] = [...list];
+    for (const [id, list] of Object.entries(pending.interfaces)) {
+      interfaces[id] = [...(interfaces[id] ?? []), ...list];
     }
+    const switchVlans: number[] = [...pending.switchVlans];
+    for (const n of flexLayoutNodes) {
+      if (n.type === "switchNode") switchVlans.push(n.data.vlanId);
+    }
+    const edgeVlans: number[] = [];
+    for (const e of flexEdges) {
+      if (e.data) edgeVlans.push(e.data.vlanId);
+    }
+    return { switchVlans, edgeVlans, interfaces };
+  }, [flexLayoutNodes, flexEdges, flexInterfaces]);
+
+  const reservePending = useCallback(
+    (alloc: { switchVlan?: number; nodeId?: string; assignment?: SegmentAssignment }) => {
+      const pending = pendingSegmentsRef.current;
+      if (alloc.switchVlan !== undefined) pending.switchVlans.push(alloc.switchVlan);
+      if (alloc.nodeId && alloc.assignment) {
+        pending.interfaces[alloc.nodeId] = [
+          ...(pending.interfaces[alloc.nodeId] ?? []),
+          alloc.assignment,
+        ];
+      }
+    },
+    [],
+  );
+
+  const sendOrQueueCommand = useCallback((nodeId: string, cmd: string) => {
+    commandQueueRef.current?.send(nodeId, cmd);
   }, []);
 
-  const bootConfiguredNode = useCallback((spec: BootNodeSpec) => {
+  const bootConfiguredNode = useCallback((spec: BootNodeSpec): Worker | null => {
     const sw = switchWorkerRef.current;
-    if (!sw) return;
+    if (!sw) return null;
 
     const impairment: LinkImpairment = {
       ...DEFAULT_IMPAIRMENT,
@@ -250,8 +315,13 @@ export default function App() {
       },
     ]);
 
-    worker.onmessage = (ev: MessageEvent<VmNodeEvent>) => {
-      const msg = ev.data;
+    const handleVmEvent = (msg: VmNodeEvent) => {
+      // Ignore late messages from a worker that was torn down or replaced,
+      // e.g. keylog lines from a previous lab reusing the same node ID.
+      if (vmWorkersRef.current.get(spec.id) !== worker) return;
+      spec.onEvent?.(msg);
+      // Challenge uploads are owned by the run coordinator.
+      if ("transferId" in msg && msg.transferId.startsWith("chg-")) return;
       if (msg.type === "ready") {
         vmStatusRef.current.set(msg.nodeId, "ready");
         setNodes((prev) =>
@@ -259,21 +329,9 @@ export default function App() {
             n.id === msg.nodeId ? { ...n, status: "ready", bootMs: msg.bootMs } : n,
           ),
         );
-        const readyResolver = nodeReadyResolversRef.current.get(msg.nodeId);
-        if (readyResolver) {
-          nodeReadyResolversRef.current.delete(msg.nodeId);
-          readyResolver();
-        }
-        const queued = pendingCommandsRef.current.get(msg.nodeId);
-        if (queued && queued.length > 0) {
-          pendingCommandsRef.current.delete(msg.nodeId);
-          setTimeout(() => {
-            vmWorkersRef.current.get(msg.nodeId)?.postMessage({
-              type: "serial0-input",
-              data: `${queued.join(" && ")}\n`,
-            });
-          }, 250);
-        }
+        // Drain once. The worker holds this input until its own bootstrap
+        // line has been sent, so no timer is needed (and none can go stale).
+        commandQueueRef.current?.drain(msg.nodeId);
       } else if (msg.type === "serial0") {
         const writer = termWritersRef.current.get(msg.nodeId);
         if (writer) {
@@ -309,12 +367,6 @@ export default function App() {
           },
         }));
       } else if (msg.type === "upload-done") {
-        const challengeUpload = challengeUploadResolversRef.current.get(msg.transferId);
-        if (challengeUpload) {
-          challengeUploadResolversRef.current.delete(msg.transferId);
-          challengeUpload.resolve();
-          return;
-        }
         const pending = uploadPendingRef.current[msg.nodeId];
         if (!pending || pending.transferId !== msg.transferId) return;
         delete uploadPendingRef.current[msg.nodeId];
@@ -327,12 +379,6 @@ export default function App() {
           },
         }));
       } else if (msg.type === "upload-error") {
-        const challengeUpload = challengeUploadResolversRef.current.get(msg.transferId);
-        if (challengeUpload) {
-          challengeUploadResolversRef.current.delete(msg.transferId);
-          challengeUpload.reject(new Error(msg.message));
-          return;
-        }
         const pending = uploadPendingRef.current[msg.nodeId];
         if (pending && pending.transferId !== msg.transferId) return;
         delete uploadPendingRef.current[msg.nodeId];
@@ -357,22 +403,52 @@ export default function App() {
       }
     };
 
+    worker.onmessage = (ev: MessageEvent<VmNodeEvent>) => handleVmEvent(ev.data);
+    // Crashes and undeliverable messages surface like a reported node error.
+    worker.onerror = (ev) => {
+      ev.preventDefault();
+      handleVmEvent({ type: "error", nodeId: spec.id, message: ev.message || "VM worker crashed" });
+    };
+    worker.onmessageerror = () => {
+      handleVmEvent({ type: "error", nodeId: spec.id, message: "VM worker sent an unreadable message" });
+    };
+
     worker.postMessage(
       {
         type: "boot",
         nodeId: spec.id,
         hostname: spec.id,
         initCommands: spec.initCommands,
+        waitForUpload: spec.waitForUpload,
+        ackId: spec.ackId,
         switchPort: channel.port2,
       },
       [channel.port2],
     );
+    return worker;
   }, []);
 
   const resetActiveNode = useCallback(() => {
     if (!activeNodeId) return;
     const node = nodes.find((n) => n.id === activeNodeId);
     if (!node) return;
+    // Refuse during boot, a preceding reset, or an active upload.
+    if (
+      !canResetNode(
+        vmStatusRef.current.get(activeNodeId),
+        Boolean(uploadPendingRef.current[activeNodeId]),
+      )
+    ) {
+      return;
+    }
+    // Replay the live canvas-owned interfaces; uploads stay volatile (ADR 0002).
+    const initCommands = buildResetCommands(
+      node.id,
+      flexInterfaces[activeNodeId] ?? [],
+      node.initCommands,
+    );
+    // Mark booting before posting so connects made during restore are queued.
+    vmStatusRef.current.set(activeNodeId, "booting");
     delete uploadPendingRef.current[activeNodeId];
     setUploadByNode((prev) => {
       const next = { ...prev };
@@ -384,19 +460,16 @@ export default function App() {
     );
     vmWorkersRef.current.get(activeNodeId)?.postMessage({
       type: "reset",
-      initCommands: [`hostname ${node.id}`, ...node.initCommands],
+      initCommands,
     });
-  }, [activeNodeId, nodes]);
+  }, [activeNodeId, nodes, flexInterfaces]);
 
   const activeNode = nodes.find((n) => n.id === activeNodeId) ?? null;
 
   const teardownAllNodes = useCallback(() => {
     challengeRunIdRef.current++;
-    for (const pending of challengeUploadResolversRef.current.values()) {
-      pending.reject(new Error("Lab reset"));
-    }
-    challengeUploadResolversRef.current.clear();
-    nodeReadyResolversRef.current.clear();
+    challengeAbortRef.current?.abort();
+    challengeAbortRef.current = null;
 
     for (const [id, worker] of vmWorkersRef.current.entries()) {
       worker.postMessage({ type: "stop" });
@@ -405,7 +478,7 @@ export default function App() {
     }
     vmWorkersRef.current.clear();
     vmStatusRef.current.clear();
-    pendingCommandsRef.current.clear();
+    commandQueueRef.current?.clear();
     pendingSerialRef.current.clear();
     uploadPendingRef.current = {};
 
@@ -418,6 +491,8 @@ export default function App() {
     setConnectSourceId(null);
     setSelectedEdgeId(null);
     setPackets([]);
+    setKeylogCount(0);
+    setTopologyError(null);
     switchWorkerRef.current?.postMessage({ type: "clear-capture" });
   }, []);
 
@@ -425,115 +500,86 @@ export default function App() {
     async (challenge: ResolvedChallengeScenario) => {
       teardownAllNodes();
       const runId = challengeRunIdRef.current;
+      const controller = new AbortController();
+      challengeAbortRef.current = controller;
+      let failed = false;
+      const isCurrent = () => challengeRunIdRef.current === runId && !failed;
 
       setActiveChallengeId(challenge.id);
       setChallengeProvisionState("booting");
       setChallengeProvisionDetail(`Booting ${challenge.nodes.length} node(s)...`);
       setActiveNodeId(challenge.defaultNodeId);
 
-      const waitForNodeReady = (nodeId: string) =>
-        new Promise<void>((resolve) => {
-          if (vmStatusRef.current.get(nodeId) === "ready") {
-            resolve();
-            return;
-          }
-          nodeReadyResolversRef.current.set(nodeId, resolve);
-        });
-
-      const uploadChallengeAsset = async (
-        nodeId: string,
-        assetName: string,
-        destPath: string,
-      ) => {
-        const url = challenge.assetUrls[assetName];
-        if (!url) {
-          throw new Error(`Missing bundled asset "${assetName}" for ${challenge.id}`);
-        }
-        const res = await fetch(url);
-        if (!res.ok) {
-          throw new Error(`Failed to fetch asset ${assetName}: HTTP ${res.status}`);
-        }
-        const buffer = await res.arrayBuffer();
-        const worker = vmWorkersRef.current.get(nodeId);
-        if (!worker) {
-          throw new Error(`Worker for node ${nodeId} is not available`);
-        }
-
-        const transferId = `chg-${runId}-${nodeId}-${assetName}-${Date.now()}`;
-        await new Promise<void>((resolve, reject) => {
-          challengeUploadResolversRef.current.set(transferId, { resolve, reject });
-          worker.postMessage(
-            { type: "upload-file", transferId, path: destPath, data: buffer },
-            [buffer],
-          );
-        });
+      const stateForPhase: Record<ProvisionPhase, "booting" | "uploading" | "configuring"> = {
+        boot: "booting",
+        upload: "uploading",
+        setup: "configuring",
+        probe: "configuring",
       };
 
-      const readyPromises = challenge.nodes.map((nodeSpec) => {
-        const readyPromise = waitForNodeReady(nodeSpec.id);
-        const ipCmd =
-          nodeSpec.vlanId === 1
-            ? `ip addr replace ${nodeSpec.ip} dev eth0 && ip link set eth0 up`
-            : `ip link add link eth0 name eth0.${nodeSpec.vlanId} type vlan id ${nodeSpec.vlanId} 2>/dev/null || true; ip link set eth0.${nodeSpec.vlanId} up && ip addr replace ${nodeSpec.ip} dev eth0.${nodeSpec.vlanId}`;
-
-        bootConfiguredNode({
-          id: nodeSpec.id,
-          ip: nodeSpec.ip,
-          initCommands: [ipCmd],
-          impairment: { linkUp: true, ...nodeSpec.impairment },
-        });
-        return { nodeSpec, readyPromise };
-      });
-
       try {
-        await Promise.all(
-          readyPromises.map(async ({ nodeSpec, readyPromise }) => {
-            await readyPromise;
-            if (challengeRunIdRef.current !== runId) return;
-
-            // Give guest init a brief beat before pushing uart3 uploads & setup commands
-            await new Promise((r) => setTimeout(r, 300));
-            if (challengeRunIdRef.current !== runId) return;
-
-            const uploads = nodeSpec.uploads ?? [];
-            if (uploads.length > 0) {
-              setChallengeProvisionState("uploading");
-              for (const u of uploads) {
-                if (challengeRunIdRef.current !== runId) return;
-                setChallengeProvisionDetail(`Uploading ${u.asset} → ${nodeSpec.id}...`);
-                await uploadChallengeAsset(nodeSpec.id, u.asset, u.destPath);
+        await provisionRun({
+          runId,
+          nodes: challenge.nodes,
+          signal: controller.signal,
+          clock: {
+            setTimeout: (fn, ms) => window.setTimeout(fn, ms),
+            clearTimeout: (handle) => window.clearTimeout(handle as number),
+          },
+          onProgress: ({ phase, detail }) => {
+            if (!isCurrent()) return;
+            setChallengeProvisionState(stateForPhase[phase]);
+            setChallengeProvisionDetail(detail);
+          },
+          transport: {
+            boot: (node, bootstrap, listener): NodeChannel => {
+              let deliver: ((ev: VmNodeEvent) => void) | null = listener;
+              const worker = bootConfiguredNode({
+                id: node.id,
+                ip: node.ip,
+                initCommands: bootstrap.initCommands,
+                waitForUpload: bootstrap.waitForUpload,
+                ackId: bootstrap.ackId,
+                impairment: { linkUp: true, ...node.impairment },
+                onEvent: (ev) => deliver?.(ev),
+              });
+              if (!worker) throw new Error("Network switch is not running");
+              return {
+                // Only the worker this run booted; never a replacement reusing the node ID.
+                post: (msg, transfer) => {
+                  if (vmWorkersRef.current.get(node.id) !== worker) return false;
+                  worker.postMessage(msg, transfer ?? []);
+                  return true;
+                },
+                close: () => {
+                  deliver = null;
+                },
+              };
+            },
+            fetchAsset: async (name, signal) => {
+              const url = challenge.assetUrls[name];
+              if (!url) {
+                throw new Error(`Missing bundled asset "${name}" for ${challenge.id}`);
               }
-            }
-
-            if (challengeRunIdRef.current !== runId) return;
-            const setupCmds = nodeSpec.setupCommands ?? [];
-            if (setupCmds.length > 0) {
-              setChallengeProvisionState("configuring");
-              setChallengeProvisionDetail(`Configuring ${nodeSpec.id}...`);
-              vmWorkersRef.current.get(nodeSpec.id)?.postMessage({
-                type: "serial0-input",
-                data: `${setupCmds.join(" && ")} && clear\n`,
-              });
-            } else {
-              vmWorkersRef.current.get(nodeSpec.id)?.postMessage({
-                type: "serial0-input",
-                data: `clear\n`,
-              });
-            }
-          }),
-        );
-
-        if (challengeRunIdRef.current === runId) {
+              const res = await fetch(url, { signal });
+              if (!res.ok) {
+                throw new Error(`Failed to fetch asset ${name}: HTTP ${res.status}`);
+              }
+              return res.arrayBuffer();
+            },
+          },
+        });
+        if (isCurrent()) {
           setChallengeProvisionState("ready");
           setChallengeProvisionDetail("");
         }
       } catch (err) {
-        if (challengeRunIdRef.current === runId) {
-          setChallengeProvisionState("error");
-          setChallengeProvisionDetail(
-            err instanceof Error ? err.message : String(err),
-          );
-        }
+        if (err instanceof ProvisionCanceled || !isCurrent()) return;
+        failed = true;
+        setChallengeProvisionState("error");
+        setChallengeProvisionDetail(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (challengeAbortRef.current === controller) challengeAbortRef.current = null;
       }
     },
     [bootConfiguredNode, teardownAllNodes],
@@ -559,14 +605,37 @@ export default function App() {
 
   const handleSwitchMode = useCallback(
     (nextMode: "challenges" | "sandbox") => {
-      if (nextMode === mode) return;
+      // Decide synchronously, before any teardown or state change.
+      const proceed = confirmWorkspaceExit(
+        mode,
+        nextMode,
+        {
+          activeChallenge: activeChallengeId !== null,
+          layoutNodes: flexLayoutNodes.length,
+          vms: vmWorkersRef.current.size,
+          pendingUploads:
+            Object.keys(uploadPendingRef.current).length +
+            (challengeAbortRef.current ? 1 : 0),
+          captureFrames: packets.length,
+          captureKeys: keylogCount,
+        },
+        (message) => window.confirm(message),
+      );
+      if (!proceed) return;
       teardownAllNodes();
       setActiveChallengeId(null);
       setChallengeProvisionState("idle");
       setChallengeProvisionDetail("");
       setMode(nextMode);
     },
-    [mode, teardownAllNodes],
+    [
+      mode,
+      activeChallengeId,
+      flexLayoutNodes.length,
+      packets.length,
+      keylogCount,
+      teardownAllNodes,
+    ],
   );
 
   const handleSolveChallenge = useCallback((challengeId: string) => {
@@ -693,19 +762,16 @@ export default function App() {
 
       const { vlanId, portIds } = edge.data;
       for (const portId of portIds) {
+        // Removal releases the membership entirely: settings, learned MACs and
+        // in-flight frames. A temporary outage uses linkUp instead.
         switchWorkerRef.current?.postMessage({
-          type: "set-impairment",
+          type: "remove-link",
           portId,
           vlanId,
-          config: { linkUp: false },
-        });
+        } satisfies SwitchRequest);
         const assigned = (flexInterfaces[portId] ?? []).find((a) => a.edgeId === edgeId);
         if (assigned) {
-          if (assigned.iface.startsWith("eth0.")) {
-            sendOrQueueCommand(portId, `ip link del ${assigned.iface} 2>/dev/null || true`);
-          } else {
-            sendOrQueueCommand(portId, `ip addr flush dev eth0 2>/dev/null || true`);
-          }
+          sendOrQueueCommand(portId, renderInterfaceRemoval(assigned));
         }
       }
 
@@ -737,7 +803,7 @@ export default function App() {
         vmWorkersRef.current.delete(nodeId);
       }
       vmStatusRef.current.delete(nodeId);
-      pendingCommandsRef.current.delete(nodeId);
+      commandQueueRef.current?.forget(nodeId);
       pendingSerialRef.current.delete(nodeId);
       switchWorkerRef.current?.postMessage({ type: "detach-port", portId: nodeId });
 
@@ -781,9 +847,16 @@ export default function App() {
       };
 
       if (tpl.kind === "switch") {
+        const planned = planSwitchVlan(topologySnapshot());
+        if (!planned.ok) {
+          setTopologyError(planned.error);
+          return;
+        }
+        setTopologyError(null);
+        const vlanId = planned.value;
+        reservePending({ switchVlan: vlanId });
         const swNum = nextSwitchNumRef.current++;
         const switchId = `sw-${swNum}`;
-        const vlanId = swNum === 1 ? 1 : swNum * 10;
         const newNode: FlexFlowNode = {
           id: switchId,
           type: "switchNode",
@@ -838,6 +911,8 @@ export default function App() {
     },
     [
       flexLayoutNodes.length,
+      topologySnapshot,
+      reservePending,
       bootConfiguredNode,
       showAllTelemetry,
       startConnectFrom,
@@ -868,34 +943,17 @@ export default function App() {
 
       if (srcNode.type === "switchNode" && dstNode.type === "switchNode") return;
 
-      const configureVmIface = (
-        vmId: string,
-        vlanId: number,
-        existingIfaces: NodeInterfaceAssignment[],
-      ): NodeInterfaceAssignment => {
-        const hasEth0 = existingIfaces.some((i) => i.iface === "eth0");
-        const iface = vlanId === 1 && !hasEth0 ? "eth0" : `eth0.${vlanId}`;
-        const numMatch = vmId.match(/(\d+)$/);
-        const hostOctet = numMatch ? ((Number(numMatch[1]) - 1) % 250) + 1 : 10;
-        const ip = `10.0.${vlanId}.${hostOctet}/24`;
-
-        if (iface === "eth0") {
-          sendOrQueueCommand(vmId, `ip addr replace ${ip} dev eth0 && ip link set eth0 up`);
-        } else {
-          sendOrQueueCommand(
-            vmId,
-            `ip link add link eth0 name ${iface} type vlan id ${vlanId} 2>/dev/null || true; ip link set ${iface} up && ip addr replace ${ip} dev ${iface}`,
-          );
-        }
-
+      // Effects for one planned membership: guest commands and switch policy.
+      const applyMember = (vmId: string, edgeId: string, assignment: SegmentAssignment) => {
+        reservePending({ nodeId: vmId, assignment });
+        sendOrQueueCommand(vmId, renderInterfaceCommand(assignment));
         switchWorkerRef.current?.postMessage({
           type: "set-impairment",
           portId: vmId,
-          vlanId,
-          config: { linkUp: true },
-        });
-
-        return { edgeId: "", iface, ip, vlanId };
+          vlanId: assignment.vlanId,
+          edgeId,
+          config: { ...DEFAULT_IMPAIRMENT },
+        } satisfies SwitchRequest);
       };
 
       if (
@@ -905,11 +963,17 @@ export default function App() {
         const swNode = srcNode.type === "switchNode" ? srcNode : dstNode;
         const vmNode = srcNode.type === "vmNode" ? srcNode : dstNode;
         if (swNode.type !== "switchNode" || vmNode.type !== "vmNode") return;
+        // Plan fully before any UI, worker or shell mutation.
+        const planned = planSwitchMember(topologySnapshot(), swNode.data.vlanId, vmNode.id);
+        if (!planned.ok) {
+          setTopologyError(planned.error);
+          return;
+        }
+        setTopologyError(null);
         const vlanId = swNode.data.vlanId;
         const edgeId = `e-${vmNode.id}-${swNode.id}-${Date.now()}`;
-        const existing = flexInterfaces[vmNode.id] ?? [];
-        const assignment = configureVmIface(vmNode.id, vlanId, existing);
-        assignment.edgeId = edgeId;
+        const assignment: NodeInterfaceAssignment = { edgeId, ...planned.value.assignment };
+        applyMember(vmNode.id, edgeId, assignment);
 
         setFlexInterfaces((prev) => ({
           ...prev,
@@ -933,18 +997,18 @@ export default function App() {
         setFlexEdges((prev) => [...prev, newEdge]);
         setSelectedEdgeId(edgeId);
       } else {
-        const srcExisting = flexInterfaces[srcNode.id] ?? [];
-        const dstExisting = flexInterfaces[dstNode.id] ?? [];
-        const bothEth0Free =
-          !srcExisting.some((i) => i.iface === "eth0") &&
-          !dstExisting.some((i) => i.iface === "eth0");
-        const vlanId = bothEth0Free ? 1 : nextP2pVlanRef.current++;
+        const planned = planDirectLink(topologySnapshot(), srcNode.id, dstNode.id);
+        if (!planned.ok) {
+          setTopologyError(planned.error);
+          return;
+        }
+        setTopologyError(null);
+        const { vlanId, members } = planned.value;
         const edgeId = `e-${srcNode.id}-${dstNode.id}-${Date.now()}`;
-
-        const srcAssign = configureVmIface(srcNode.id, vlanId, srcExisting);
-        srcAssign.edgeId = edgeId;
-        const dstAssign = configureVmIface(dstNode.id, vlanId, dstExisting);
-        dstAssign.edgeId = edgeId;
+        const srcAssign: NodeInterfaceAssignment = { edgeId, ...members[0].assignment };
+        const dstAssign: NodeInterfaceAssignment = { edgeId, ...members[1].assignment };
+        applyMember(srcNode.id, edgeId, srcAssign);
+        applyMember(dstNode.id, edgeId, dstAssign);
 
         setFlexInterfaces((prev) => ({
           ...prev,
@@ -970,7 +1034,7 @@ export default function App() {
         setSelectedEdgeId(edgeId);
       }
     },
-    [flexLayoutNodes, flexEdges, flexInterfaces, sendOrQueueCommand],
+    [flexLayoutNodes, flexEdges, topologySnapshot, reservePending, sendOrQueueCommand],
   );
 
   const changeFlexEdgeImpairment = useCallback(
@@ -984,8 +1048,9 @@ export default function App() {
               type: "set-impairment",
               portId,
               vlanId: edge.data.vlanId,
+              edgeId: edge.id,
               config: nextImp,
-            });
+            } satisfies SwitchRequest);
           }
           return {
             ...edge,
@@ -1075,8 +1140,8 @@ export default function App() {
     if (!tappedEdge?.data) return null;
     return {
       label: `${tappedEdge.source} ↔ ${tappedEdge.target} (VLAN ${tappedEdge.data.vlanId})`,
+      edgeId: tappedEdge.id,
       vlanId: tappedEdge.data.vlanId,
-      portIds: tappedEdge.data.portIds,
     };
   }, [flexEdges]);
 
@@ -1130,7 +1195,11 @@ export default function App() {
             <button
               type="button"
               className="btn-secondary"
-              disabled={!activeNode}
+              disabled={
+                !activeNode ||
+                activeNode.status !== "ready" ||
+                uploadByNode[activeNode.id]?.state === "uploading"
+              }
               onClick={resetActiveNode}
             >
               Reset Snapshot
@@ -1168,6 +1237,14 @@ export default function App() {
       ) : (
         <div className="flex-workspace">
         <div className="flex-main">
+          {topologyError && (
+            <div className="status-pill status-error" role="alert">
+              {topologyError}{" "}
+              <button type="button" className="btn-secondary" onClick={() => setTopologyError(null)}>
+                Dismiss
+              </button>
+            </div>
+          )}
           <FlexCanvas
             nodes={flexRenderNodes}
             edges={flexEdges}

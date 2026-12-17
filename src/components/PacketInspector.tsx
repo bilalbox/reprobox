@@ -1,10 +1,9 @@
 import { useState } from "react";
 import type { PacketSummary } from "../lib/packet-dissector.ts";
+import { matchesTap, type TapSelection } from "../lib/tap.ts";
 
-export interface TapFilter {
+export interface TapFilter extends TapSelection {
   label: string;
-  vlanId: number;
-  portIds: string[];
 }
 
 interface PacketInspectorProps {
@@ -32,13 +31,7 @@ export function PacketInspector({
   const [filter, setFilter] = useState("");
 
   const firstTs = packets.length > 0 ? packets[0].tsUs : 0;
-  const tapFiltered = tapFilter
-    ? packets.filter(
-        (p) =>
-          p.vlanId === tapFilter.vlanId &&
-          (tapFilter.portIds.length === 0 || tapFilter.portIds.includes(p.srcPortId)),
-      )
-    : packets;
+  const tapFiltered = tapFilter ? packets.filter((p) => matchesTap(p, tapFilter)) : packets;
 
   const q = filter.trim().toLowerCase();
   const visible = q

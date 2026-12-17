@@ -11,6 +11,12 @@ export interface PacketSummary {
   tsUs: number;
   srcPortId: string;
   vlanId: number;
+  /**
+   * Sandbox edges this frame traversed, recorded by the switch at admission:
+   * the admitted source edge plus each destination edge accepted for delivery.
+   * Empty for ports without edge identity (challenge defaults).
+   */
+  edgeIds: string[];
   srcMac: string;
   dstMac: string;
   srcIp: string;
@@ -163,6 +169,7 @@ export function dissectFrame(
     tsUs,
     srcPortId,
     vlanId: 1,
+    edgeIds: [],
     srcMac,
     dstMac,
     srcIp: srcMac,

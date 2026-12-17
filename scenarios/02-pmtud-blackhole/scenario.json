@@ -30,7 +30,8 @@
       "uploads": [
         { "asset": "setup-server.sh", "destPath": "/tmp/challenge/setup-server.sh" }
       ],
-      "setupCommands": ["sh /tmp/challenge/setup-server.sh"]
+      "setupCommands": ["sh /tmp/challenge/setup-server.sh"],
+      "readiness": { "kind": "http", "url": "http://127.0.0.1/health", "expectBody": "ok" }
     }
   ],
   "links": [

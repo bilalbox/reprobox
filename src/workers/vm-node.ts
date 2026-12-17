@@ -1,5 +1,9 @@
+import { uploadReadyCommand, waitForUploadReceiver } from "../lib/upload-ready.ts";
 import { V86 } from "../vendor/v64/libv86.mjs";
 import { MAX_UPLOAD_BYTES, buildUploadFrame } from "../lib/upload-frame.ts";
+import { SerialInputGate, joinShellCommands } from "../flex/interfaces.ts";
+import { readActivePair, type LockManagerLike } from "../lib/artifact-store.ts";
+import { PhaseOutputParser, renderPhaseCommand, type PhaseEnd } from "../challenges/provision.ts";
 
 export interface NodeTelemetry {
   host: string;
@@ -17,9 +21,20 @@ export type VmNodeRequest =
       nodeId: string;
       hostname?: string;
       initCommands?: string[];
+      waitForUpload?: boolean;
+      /**
+       * Challenge runs only: wrap the bootstrap line in a completion marker,
+       * answer with `phase-done` for this id, and hold terminal input until
+       * `release-input`.
+       */
+      ackId?: string;
       switchPort: MessagePort;
     }
   | { type: "serial0-input"; data: string }
+  /** Runs one marked shell command after the bootstrap; answers phase-done/phase-error. */
+  | { type: "run-phase"; id: string; command: string; timeoutMs: number }
+  /** Ends a challenge's setup: optionally clears the screen, then lets typed input through. */
+  | { type: "release-input"; clearScreen: boolean }
   | { type: "reset"; initCommands?: string[] }
   | {
       type: "upload-file";
@@ -55,23 +70,42 @@ export type VmNodeEvent =
       transferId: string;
       message: string;
     }
+  | { type: "phase-done"; nodeId: string; id: string; status: number }
+  | { type: "phase-error"; nodeId: string; id: string; message: string }
   | { type: "error"; nodeId: string; message: string };
 
-const OPFS_DIR = "net-jvm-lab-v1";
 const UPLOAD_CHUNK = 512;
 const UPLOAD_CHUNK_YIELD_MS = 2;
 const UPLOAD_TIMEOUT_MS = 120_000;
+const BOOTSTRAP_PHASE_TIMEOUT_MS = 60_000;
 
 let nodeId = "node-1";
 let emulator: InstanceType<typeof V86> | null = null;
 let switchPort: MessagePort | null = null;
 let cachedStateBuffer: ArrayBuffer | null = null;
 /** Queued once per boot/reset; flushed from emulator-started (also fires on restore). */
-let pendingBootstrap: { hostname?: string; initCommands?: string[] } | null = null;
+let pendingBootstrap: { hostname?: string; initCommands?: string[]; ackId?: string } | null = null;
 let bootstrapTimer: ReturnType<typeof setTimeout> | null = null;
 let bootstrapGeneration = 0;
 let bootStartedAt = 0;
+/**
+ * Holds ttyS0 input until the current boot/reset bootstrap line is sent.
+ * Starts closed: keystrokes typed while the images load are kept for the guest.
+ */
+const inputGate = new SerialInputGate();
+inputGate.close();
+/** Challenge nodes keep typed input held from boot until `release-input`. */
+let holdInput = false;
+/** True once this boot/reset's bootstrap line has been typed. */
+let bootstrapSent = false;
+/** Marked shell commands: at most one in flight, never before the bootstrap. */
+const phaseParser = new PhaseOutputParser();
+const phaseQueue: { id: string; command: string; timeoutMs: number }[] = [];
+let activePhase: { id: string; timer: ReturnType<typeof setTimeout> } | null = null;
+/** Bumped by reset so an in-flight upload stops sending bytes into the restored guest. */
+let uploadAbortGeneration = 0;
 
+let uploadReady: Promise<boolean> | undefined;
 let uploadBusy = false;
 let activeTransferId: string | null = null;
 let activeTransferTotal = 0;
@@ -79,13 +113,6 @@ let uploadResolve: ((line: string) => void) | null = null;
 let uploadReject: ((err: Error) => void) | null = null;
 let s3Line = "";
 
-async function readOpfsArrayBuffer(name: string): Promise<ArrayBuffer> {
-  const root = await navigator.storage.getDirectory();
-  const dir = await root.getDirectoryHandle(OPFS_DIR);
-  const handle = await dir.getFileHandle(name);
-  const file = await handle.getFile();
-  return file.arrayBuffer();
-}
 
 /**
  * v86 loads graphics plugins via importScripts() when available. Module
@@ -153,6 +180,9 @@ function attachListeners(vm: InstanceType<typeof V86>): void {
   };
 
   vm.add_listener("serial0-output-byte", (byte: number) => {
+    // Tee: markers are detected here and still reach xterm unchanged.
+    const end = phaseParser.push(byte);
+    if (end) handlePhaseEnd(end);
     s0Buf.push(byte);
     if (s0Buf.length >= 512) {
       if (s0Timer) clearTimeout(s0Timer);
@@ -227,10 +257,63 @@ function attachListeners(vm: InstanceType<typeof V86>): void {
   });
 }
 
-function queueBootstrap(hostname?: string, initCommands?: string[]): void {
-  pendingBootstrap = { hostname, initCommands };
+function startPhase(id: string, timeoutMs: number): void {
+  const timer = setTimeout(() => {
+    if (activePhase?.id !== id) return;
+    activePhase = null;
+    postMessage({
+      type: "phase-error",
+      nodeId,
+      id,
+      message: `no completion marker within ${Math.round(timeoutMs / 1000)}s`,
+    } satisfies VmNodeEvent);
+    pumpPhases();
+  }, timeoutMs);
+  activePhase = { id, timer };
+}
+
+function handlePhaseEnd(end: PhaseEnd): void {
+  // Ignore markers from stale or unknown phases (e.g. scrollback replays).
+  if (!activePhase || activePhase.id !== end.id) return;
+  clearTimeout(activePhase.timer);
+  activePhase = null;
+  postMessage({ type: "phase-done", nodeId, id: end.id, status: end.status } satisfies VmNodeEvent);
+  pumpPhases();
+}
+
+function pumpPhases(): void {
+  if (!emulator || !bootstrapSent || activePhase) return;
+  const next = phaseQueue.shift();
+  if (!next) return;
+  startPhase(next.id, next.timeoutMs);
+  // Sent directly: typed input stays held behind the gate meanwhile.
+  emulator.serial0_send(`${renderPhaseCommand(next.id, next.command)}\n`);
+}
+
+function cancelPhases(reason: string): void {
+  const canceled = [...(activePhase ? [activePhase.id] : []), ...phaseQueue.map((p) => p.id)];
+  if (activePhase) clearTimeout(activePhase.timer);
+  activePhase = null;
+  phaseQueue.length = 0;
+  phaseParser.reset();
+  for (const id of canceled) {
+    postMessage({ type: "phase-error", nodeId, id, message: reason } satisfies VmNodeEvent);
+  }
+}
+
+function queueBootstrap(
+  hostname: string | undefined,
+  initCommands: string[] | undefined,
+  ackId: string | undefined,
+  { dropHeldInput }: { dropHeldInput: boolean },
+): void {
+  pendingBootstrap = { hostname, initCommands, ackId };
+  bootstrapSent = false;
   // Invalidate any in-flight serial inject from a prior boot/reset.
   bootstrapGeneration++;
+  // A reset starts a new guest: input typed for the old one is dropped. On
+  // first boot the gate is already closed and keeps what was typed early.
+  if (dropHeldInput) inputGate.close();
   if (bootstrapTimer) {
     clearTimeout(bootstrapTimer);
     bootstrapTimer = null;
@@ -241,6 +324,7 @@ function flushBootstrap(vm: InstanceType<typeof V86>): void {
   const pending = pendingBootstrap;
   pendingBootstrap = null;
   if (!pending) return;
+  const send = (data: string) => vm.serial0_send(data);
 
   const cmds: string[] = [];
   if (pending.hostname) {
@@ -249,13 +333,29 @@ function flushBootstrap(vm: InstanceType<typeof V86>): void {
   if (pending.initCommands && pending.initCommands.length > 0) {
     cmds.push(...pending.initCommands);
   }
-  if (cmds.length === 0) return;
+  const ackId = pending.ackId;
+  if (cmds.length === 0 && !ackId) {
+    bootstrapSent = true;
+    if (!holdInput) inputGate.release(send);
+    pumpPhases();
+    return;
+  }
 
   const gen = bootstrapGeneration;
   bootstrapTimer = setTimeout(() => {
     bootstrapTimer = null;
     if (gen !== bootstrapGeneration) return;
-    vm.serial0_send(`\n${cmds.join(" && ")}\n`);
+    const line = joinShellCommands(cmds);
+    if (ackId) {
+      // Challenge: the guest acknowledges completion; later phases queue behind it.
+      startPhase(ackId, BOOTSTRAP_PHASE_TIMEOUT_MS);
+      send(`\n${renderPhaseCommand(ackId, line)}\n`);
+    } else {
+      send(`\n${line}\n`);
+    }
+    bootstrapSent = true;
+    if (!holdInput) inputGate.release(send);
+    pumpPhases();
   }, 150);
 }
 
@@ -264,7 +364,11 @@ function sleep(ms: number): Promise<void> {
 }
 
 async function sendUploadChunks(vm: InstanceType<typeof V86>, frame: Uint8Array): Promise<void> {
+  const generation = uploadAbortGeneration;
   for (let offset = 0; offset < frame.byteLength; offset += UPLOAD_CHUNK) {
+    if (generation !== uploadAbortGeneration) {
+      throw new Error("Upload canceled by snapshot reset");
+    }
     const end = Math.min(offset + UPLOAD_CHUNK, frame.byteLength);
     vm.serial_send_bytes(3, frame.subarray(offset, end));
     if (end < frame.byteLength) {
@@ -322,6 +426,16 @@ async function uploadFile(
   }
 
   uploadBusy = true;
+  if (uploadReady && !(await uploadReady)) {
+    uploadBusy = false;
+    postMessage({
+      type: "upload-error",
+      nodeId,
+      transferId,
+      message: "Timed out waiting for the guest upload receiver",
+    } satisfies VmNodeEvent);
+    return;
+  }
   activeTransferId = transferId;
   activeTransferTotal = bytes.byteLength;
   s3Line = "";
@@ -330,6 +444,8 @@ async function uploadFile(
     uploadResolve = resolve;
     uploadReject = reject;
   });
+  // A reset may reject the ack before it is awaited; the send loop reports it.
+  ackPromise.catch(() => {});
 
   const timeout = setTimeout(() => {
     uploadReject?.(new Error("Upload timed out waiting for guest ack"));
@@ -400,15 +516,24 @@ async function bootNode(msg: Extract<VmNodeRequest, { type: "boot" }>): Promise<
   postMessage({ type: "booting", nodeId } satisfies VmNodeEvent);
 
   bootStartedAt = performance.now();
-  const [stateBuffer, rootfsBuffer] = await Promise.all([
-    readOpfsArrayBuffer("base.state"),
-    readOpfsArrayBuffer("rootfs.img"),
+  // Both images come from one complete generation, read under the shared lock.
+  const [{ state: stateBuffer, rootfs: rootfsBuffer }] = await Promise.all([
+    readActivePair(
+      await navigator.storage.getDirectory(),
+      (navigator as Navigator & { locks?: LockManagerLike }).locks,
+    ),
     ensureBochsVgaAdapter(),
   ]);
   cachedStateBuffer = stateBuffer;
 
   // Queue before constructing the VM: initial_state restore fires emulator-started.
-  queueBootstrap(msg.hostname, msg.initCommands);
+  holdInput = Boolean(msg.ackId);
+  queueBootstrap(
+    msg.hostname,
+    msg.waitForUpload ? [...(msg.initCommands ?? []), uploadReadyCommand] : msg.initCommands,
+    msg.ackId,
+    { dropHeldInput: false },
+  );
 
   const vm = new V86({
     wasm_path: "/v64/v86.wasm",
@@ -440,6 +565,7 @@ async function bootNode(msg: Extract<VmNodeRequest, { type: "boot" }>): Promise<
   };
 
   attachListeners(vm);
+  uploadReady = msg.waitForUpload ? waitForUploadReceiver(vm) : undefined;
   emulator = vm;
 
   // Fires on first start and again after restore_state()+run() — single flush site.
@@ -452,9 +578,13 @@ async function bootNode(msg: Extract<VmNodeRequest, { type: "boot" }>): Promise<
 
 async function resetNode(initCommands?: string[]): Promise<void> {
   if (!emulator || !cachedStateBuffer) return;
+  // Never let upload bytes race into the restored guest.
+  uploadAbortGeneration++;
+  uploadReject?.(new Error("Upload canceled by snapshot reset"));
+  cancelPhases("canceled by snapshot reset");
   bootStartedAt = performance.now();
   // Queue before restore: restore_state()+run() re-fires emulator-started, which flushes.
-  queueBootstrap(undefined, initCommands);
+  queueBootstrap(undefined, initCommands, undefined, { dropHeldInput: true });
   await emulator.restore_state(cachedStateBuffer.slice(0));
   emulator.run();
 }
@@ -465,12 +595,21 @@ self.onmessage = async (event: MessageEvent<VmNodeRequest>) => {
     if (msg.type === "boot") {
       await bootNode(msg);
     } else if (msg.type === "serial0-input") {
-      emulator?.serial0_send(msg.data);
+      inputGate.submit(msg.data, (data) => emulator?.serial0_send(data));
+    } else if (msg.type === "run-phase") {
+      phaseQueue.push({ id: msg.id, command: msg.command, timeoutMs: msg.timeoutMs });
+      pumpPhases();
+    } else if (msg.type === "release-input") {
+      holdInput = false;
+      const send = (data: string) => emulator?.serial0_send(data);
+      if (msg.clearScreen) send("clear\n");
+      inputGate.release(send);
     } else if (msg.type === "reset") {
       await resetNode(msg.initCommands);
     } else if (msg.type === "upload-file") {
       await uploadFile(msg.transferId, msg.path, msg.data);
     } else if (msg.type === "stop") {
+      cancelPhases("node stopped");
       await emulator?.stop();
       emulator = null;
       switchPort?.close();

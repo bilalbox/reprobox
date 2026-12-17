@@ -1,3 +1,5 @@
+> **Historical design document.** This is the original proposal. Several of its specifics no longer match the app: it describes a 32-bit Alpine-style guest, 32-bit JDK 17/21, immutable artifact caching and a single Flex Canvas workspace. The current guest is x86-64 Debian with JDK 21, and the app has two workspaces, Challenges and Sandbox. For supported behavior see the [README](README.md); for workspace boundaries see [ADR 0003](docs/adr/0003-workspaces.md). The examples below are kept as a historical record.
+
 # Browser-Based Linux, Networking, TLS & JVM Lab (`v86` + Cloudflare Workers)
 
 ## 1. Objective & Architecture Constraints
@@ -170,7 +172,7 @@ export default {
 
 ## 6. UI — Flex Canvas (`src/`)
 
-Flex Canvas is the sole workspace (see `docs/adr/0001-flex-canvas-only.md`). Guided Labs / canned scenario runbooks were removed.
+*(Historical.)* At the time of writing, Flex Canvas was the sole workspace (see `docs/adr/0001-flex-canvas-only.md`). Guided Labs / canned scenario runbooks were removed. It is now the Sandbox workspace, next to Challenges ([ADR 0003](docs/adr/0003-workspaces.md)).
 
 * **Node Palette & Spawning:** Drag/click to add node templates (*Linux Net/TLS Node*, *JVM 21 App Node*, *Nginx Reverse Proxy*, *Virtual L2 Switch*), each backed by a cached OPFS snapshot in its own `vm-node.ts` worker.
 * **Hover & Toggleable Telemetry Overlays:** Compact status card on hover (global toggle to pin all)—`hostname`, interface IPs, CPU %, memory, disk (`tmpfs`), uptime.

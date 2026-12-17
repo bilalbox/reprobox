@@ -30,7 +30,8 @@
       "uploads": [
         { "asset": "setup-nginx.sh", "destPath": "/tmp/challenge/setup-nginx.sh" }
       ],
-      "setupCommands": ["sh /tmp/challenge/setup-nginx.sh"]
+      "setupCommands": ["sh /tmp/challenge/setup-nginx.sh"],
+      "readiness": { "kind": "tcp-listen", "port": 443 }
     }
   ],
   "links": [

@@ -126,6 +126,37 @@ static int configure_tty(int fd) {
   return 0;
 }
 
+/* Read and discard n bytes so the next frame starts aligned. */
+static int drain(int fd, uint64_t n) {
+  uint8_t buf[4096];
+  while (n > 0) {
+    size_t want = n < sizeof(buf) ? (size_t)n : sizeof(buf);
+    if (read_exact(fd, buf, want) < 0) return -1;
+    n -= want;
+  }
+  return 0;
+}
+
+/* Consume the rest of a rejected frame, then send its single final line. */
+static int reject(int fd, uint64_t remaining, const char *msg) {
+  if (drain(fd, remaining) < 0) return -1;
+  emit(fd, msg);
+  return 0;
+}
+
+static int reject_errno(int fd, uint64_t remaining, const char *stage, int err) {
+  char msg[256];
+  snprintf(msg, sizeof(msg), "ERR %s: %s\n", stage, strerror(err));
+  return reject(fd, remaining, msg);
+}
+
+/*
+ * Replacement policy: the payload is staged in a private sibling file
+ * (mkstemp, 0600) and renamed over the destination only after the CRC
+ * matches, so a failed transfer never touches the previous file.
+ * Existing regular files keep their permission bits (0777 mask); new files
+ * get 0644. Symlinks and special files are rejected, not followed.
+ */
 static int handle_one(int fd) {
   uint8_t hdr[8];
   if (read_exact(fd, hdr, 8) < 0) return -1;
@@ -149,15 +180,6 @@ static int handle_one(int fd) {
   if (read_exact(fd, path, path_len) < 0) return -1;
   path[path_len] = '\0';
 
-  if (path[0] != '/') {
-    emit(fd, "ERR path must be absolute\n");
-    return 0;
-  }
-  if (strstr(path, "..") != NULL) {
-    emit(fd, "ERR path rejects ..\n");
-    return 0;
-  }
-
   uint8_t lenbuf[4];
   if (read_exact(fd, lenbuf, 4) < 0) return -1;
   uint32_t data_len =
@@ -167,37 +189,49 @@ static int handle_one(int fd) {
     emit(fd, "ERR file too large\n");
     return 0;
   }
+  /* Bytes still owed by the host for this frame: payload plus CRC. */
+  const uint64_t body = (uint64_t)data_len + 4u;
 
-  if (mkdir_p_parent(path) < 0) {
-    emitf(fd, "ERR mkdir: %s\n", strerror(errno));
-    return 0;
+  if (path[0] != '/') return reject(fd, body, "ERR path must be absolute\n");
+  if (strstr(path, "..") != NULL) return reject(fd, body, "ERR path rejects ..\n");
+
+  if (mkdir_p_parent(path) < 0) return reject_errno(fd, body, "mkdir", errno);
+
+  mode_t mode = 0644;
+  struct stat st;
+  if (lstat(path, &st) == 0) {
+    if (S_ISLNK(st.st_mode)) return reject(fd, body, "ERR destination is a symlink\n");
+    if (!S_ISREG(st.st_mode)) return reject(fd, body, "ERR destination is not a regular file\n");
+    mode = st.st_mode & 0777;
+  } else if (errno != ENOENT) {
+    return reject_errno(fd, body, "stat", errno);
   }
 
-  int out = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-  if (out < 0) {
-    emitf(fd, "ERR open: %s\n", strerror(errno));
-    return 0;
-  }
+  /* Sibling staging file in the destination directory, so rename is atomic. */
+  char tmp[MAX_PATH + 16];
+  const char *slash = strrchr(path, '/');
+  int dir_len = (int)(slash - path);
+  int n = snprintf(tmp, sizeof(tmp), "%.*s/.upld-XXXXXX", dir_len, path);
+  if (n < 0 || (size_t)n >= sizeof(tmp)) return reject(fd, body, "ERR path too long\n");
+  int out = mkstemp(tmp);
+  if (out < 0) return reject_errno(fd, body, "open", errno);
 
   uint32_t crc = 0xFFFFFFFFu;
   uint32_t received = 0;
   uint32_t next_prog = PROG_EVERY;
   uint8_t chunk[4096];
+  int write_err = 0;
 
   while (received < data_len) {
     uint32_t remain = data_len - received;
     size_t want = remain < sizeof(chunk) ? remain : sizeof(chunk);
     if (read_exact(fd, chunk, want) < 0) {
       close(out);
-      unlink(path);
+      unlink(tmp);
       return -1;
     }
-    if (write_all(out, chunk, want) < 0) {
-      close(out);
-      unlink(path);
-      emitf(fd, "ERR write: %s\n", strerror(errno));
-      return 0;
-    }
+    /* After a disk error keep consuming the body so the stream stays aligned. */
+    if (!write_err && write_all(out, chunk, want) < 0) write_err = errno;
     crc = crc32_update(crc, chunk, want);
     received += (uint32_t)want;
     if (received >= next_prog || received == data_len) {
@@ -205,20 +239,48 @@ static int handle_one(int fd) {
       next_prog = received + PROG_EVERY;
     }
   }
-  close(out);
   crc = ~crc;
 
   uint8_t crcbuf[4];
   if (read_exact(fd, crcbuf, 4) < 0) {
-    unlink(path);
+    close(out);
+    unlink(tmp);
     return -1;
   }
   uint32_t expect =
       ((uint32_t)crcbuf[0] << 24) | ((uint32_t)crcbuf[1] << 16) |
       ((uint32_t)crcbuf[2] << 8) | (uint32_t)crcbuf[3];
-  if (expect != crc) {
-    unlink(path);
-    emit(fd, "ERR crc mismatch\n");
+
+  const char *stage = NULL;
+  int err = 0;
+  if (write_err) {
+    stage = "write";
+    err = write_err;
+  } else if (expect != crc) {
+    stage = "crc";
+  } else if (fchmod(out, mode) < 0) {
+    stage = "chmod";
+    err = errno;
+  } else if (fsync(out) < 0) {
+    stage = "sync";
+    err = errno;
+  }
+  if (close(out) < 0 && !stage) {
+    stage = "close";
+    err = errno;
+  }
+  if (!stage && rename(tmp, path) < 0) {
+    stage = "rename";
+    err = errno;
+  }
+
+  if (stage) {
+    unlink(tmp);
+    if (strcmp(stage, "crc") == 0) {
+      emit(fd, "ERR crc mismatch\n");
+    } else {
+      emitf(fd, "ERR %s: %s\n", stage, strerror(err));
+    }
     return 0;
   }
 
