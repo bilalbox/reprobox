@@ -1,0 +1,46 @@
+{
+  "id": "07-mtls-required",
+  "order": 7,
+  "title": "Mutual TLS Rejected",
+  "track": "tls",
+  "difficulty": "intermediate",
+  "teaser": "The server demands a trusted client certificate during the TLS handshake.",
+  "mission": "From `client`, `curl --cacert /opt/lab/certs/ca.crt https://mtls.lab.local/flag` returns `400 No required SSL certificate was sent`. Two client certificate/key pairs are installed in `/etc/client-certs/`. Verify which one is trusted by the Lab Root CA and authenticate with mutual TLS to retrieve the flag.",
+  "flagFormat": "FLAG{...}",
+  "flagSha256": "4206bde23a1ceee94291ccc9f7ee487669e8c613d9edf7cc70ad80b77bac31d8",
+  "defaultNodeId": "client",
+  "nodes": [
+    {
+      "id": "client",
+      "label": "client",
+      "role": "linux",
+      "ip": "10.0.1.1/24",
+      "vlanId": 1,
+      "uploads": [
+        { "asset": "setup-client.sh", "destPath": "/tmp/challenge/setup-client.sh" }
+      ],
+      "setupCommands": ["sh /tmp/challenge/setup-client.sh"]
+    },
+    {
+      "id": "nginx",
+      "label": "nginx",
+      "role": "nginx",
+      "ip": "10.0.1.2/24",
+      "vlanId": 1,
+      "terminalLocked": true,
+      "uploads": [
+        { "asset": "setup-nginx.sh", "destPath": "/tmp/challenge/setup-nginx.sh" }
+      ],
+      "setupCommands": ["sh /tmp/challenge/setup-nginx.sh"],
+      "readiness": { "kind": "tcp-listen", "port": 443 }
+    }
+  ],
+  "links": [
+    { "from": "client", "to": "nginx", "label": "VLAN 1 · 10.0.1.0/24" }
+  ],
+  "hints": [
+    "Inspect both certificates in `/etc/client-certs/` with `openssl verify -CAfile /opt/lab/certs/ca.crt /etc/client-certs/*.crt` or check their issuers with `openssl x509 -noout -issuer -subject -in <cert>`.",
+    "Pass the trusted client certificate and matching private key to curl using `--cert` and `--key` along with `--cacert /opt/lab/certs/ca.crt`."
+  ],
+  "walkthrough": "`dev-client.crt` is signed by `Rogue-CA`, which Nginx rejects with HTTP 400. `service-client.crt` is signed by `NetJvmLab-CA` (`/opt/lab/certs/ca.crt`). Run `curl --cacert /opt/lab/certs/ca.crt --cert /etc/client-certs/service-client.crt --key /etc/client-certs/service-client.key https://mtls.lab.local/flag` to retrieve the flag."
+}

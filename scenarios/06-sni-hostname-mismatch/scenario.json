@@ -1,0 +1,45 @@
+{
+  "id": "06-sni-hostname-mismatch",
+  "order": 6,
+  "title": "Wrong Cert for SNI",
+  "track": "tls",
+  "difficulty": "intermediate",
+  "teaser": "A multi-tenant TLS server presents the wrong certificate for api.lab.local.",
+  "mission": "From `client`, running `curl --cacert /opt/lab/certs/ca.crt https://api.lab.local/flag` fails with a hostname verification error because Nginx returns the certificate for `portal.lab.local`. Diagnose the SNI mismatch, fix Nginx's virtual host configuration on `nginx` without disabling verification (`-k`), and retrieve the flag.",
+  "flagFormat": "FLAG{...}",
+  "flagSha256": "7c816db3dbc3dba689b8b65cac574bb0bdba45eb48b81001e4478c1a2703c8c2",
+  "defaultNodeId": "client",
+  "nodes": [
+    {
+      "id": "client",
+      "label": "client",
+      "role": "linux",
+      "ip": "10.0.1.1/24",
+      "vlanId": 1,
+      "uploads": [
+        { "asset": "setup-client.sh", "destPath": "/tmp/challenge/setup-client.sh" }
+      ],
+      "setupCommands": ["sh /tmp/challenge/setup-client.sh"]
+    },
+    {
+      "id": "nginx",
+      "label": "nginx",
+      "role": "nginx",
+      "ip": "10.0.1.2/24",
+      "vlanId": 1,
+      "uploads": [
+        { "asset": "setup-nginx.sh", "destPath": "/tmp/challenge/setup-nginx.sh" }
+      ],
+      "setupCommands": ["sh /tmp/challenge/setup-nginx.sh"],
+      "readiness": { "kind": "tcp-listen", "port": 443 }
+    }
+  ],
+  "links": [
+    { "from": "client", "to": "nginx", "label": "VLAN 1 · 10.0.1.0/24" }
+  ],
+  "hints": [
+    "Run `openssl s_client -connect api.lab.local:443 -servername api.lab.local </dev/null 2>/dev/null | openssl x509 -noout -subject -ext subjectAltName` from `client` to see which certificate Nginx actually serves.",
+    "Check `/etc/nginx/nginx.conf` on `nginx`. Look closely at the `server_name` directive on the second `server` block that references `/etc/nginx/certs/api.crt`."
+  ],
+  "walkthrough": "The second `server` block in `/etc/nginx/nginx.conf` uses the valid `api.crt` certificate but has `server_name api.internal.local;`, so requests with SNI `api.lab.local` fall back to the `default_server` (`portal.lab.local`). On `nginx`, change `server_name api.internal.local;` to `server_name api.lab.local;`, run `nginx -s reload`, then run `curl --cacert /opt/lab/certs/ca.crt https://api.lab.local/flag` from `client`."
+}

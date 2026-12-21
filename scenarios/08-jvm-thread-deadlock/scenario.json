@@ -1,0 +1,33 @@
+{
+  "id": "08-jvm-thread-deadlock",
+  "order": 8,
+  "title": "Frozen Order Workers",
+  "track": "jvm",
+  "difficulty": "intermediate",
+  "teaser": "A Java order service stays healthy on /health while background workers stop making progress.",
+  "mission": "An order-processing Java service is running on `app`, and `/health` still returns `ok`, yet completed orders are stuck at `0`. Use JDK diagnostic tools (`jps`, `jstack`, or `jcmd`) to find the Java-level deadlock and identify the two lock classes involved. Submit their simple class names in alphabetical order as `FLAG{ClassA_ClassB}`.",
+  "flagFormat": "FLAG{ClassA_ClassB}",
+  "flagSha256": "9d94a16ad14a7b939e560bf3b792723c657940664c2e35e19b70cd8875b782ce",
+  "defaultNodeId": "app",
+  "nodes": [
+    {
+      "id": "app",
+      "label": "app",
+      "role": "jvm",
+      "ip": "10.0.1.1/24",
+      "vlanId": 1,
+      "uploads": [
+        { "asset": "order-service.jar", "destPath": "/tmp/challenge/order-service.jar" },
+        { "asset": "setup-app.sh", "destPath": "/tmp/challenge/setup-app.sh" }
+      ],
+      "setupCommands": ["sh /tmp/challenge/setup-app.sh"],
+      "readiness": { "kind": "http", "url": "http://127.0.0.1:8080/health", "expectBody": "ok", "deadlineMs": 120000 }
+    }
+  ],
+  "links": [],
+  "hints": [
+    "Find the Java PID with `jps -l` and take a thread dump with `jstack <pid>` or `jcmd <pid> Thread.print`.",
+    "Scroll to the bottom of the thread dump for the `Found one Java-level deadlock:` section and note the two class names in `com.reprobox.deadlock.*`."
+  ],
+  "walkthrough": "Run `jps -l` to get the PID of `order-service.jar`, then run `jstack <pid>` (or `jcmd <pid> Thread.print`). At the bottom, the JVM reports `Found one Java-level deadlock:` between `order-worker-alpha` and `order-worker-beta` waiting on `com.reprobox.deadlock.InventoryLock` and `com.reprobox.deadlock.LedgerLock`. Submit `FLAG{InventoryLock_LedgerLock}`."
+}

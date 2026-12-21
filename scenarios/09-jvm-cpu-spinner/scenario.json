@@ -1,0 +1,33 @@
+{
+  "id": "09-jvm-cpu-spinner",
+  "order": 9,
+  "title": "Runaway CPU Thread",
+  "track": "jvm",
+  "difficulty": "intermediate",
+  "teaser": "A Java metrics service pegs CPU inside a single hot background thread.",
+  "mission": "A Java metrics service is running on `app` and one worker thread is burning excessive CPU. Use Linux and JDK diagnostic tools (`jps`, `ps -L` or `top -H`, `jstack`, or `jcmd ... JFR.start`) to identify the simple name of the custom Java method spending the most CPU time, and submit it as `FLAG{methodName}`.",
+  "flagFormat": "FLAG{methodName}",
+  "flagSha256": "be8ce723dcaad4bb0ff5797b82a4135aa02600e413666f2d35e4755a2839f3d4",
+  "defaultNodeId": "app",
+  "nodes": [
+    {
+      "id": "app",
+      "label": "app",
+      "role": "jvm",
+      "ip": "10.0.1.1/24",
+      "vlanId": 1,
+      "uploads": [
+        { "asset": "metrics-service.jar", "destPath": "/tmp/challenge/metrics-service.jar" },
+        { "asset": "setup-app.sh", "destPath": "/tmp/challenge/setup-app.sh" }
+      ],
+      "setupCommands": ["sh /tmp/challenge/setup-app.sh"],
+      "readiness": { "kind": "http", "url": "http://127.0.0.1:8080/health", "expectBody": "ok", "deadlineMs": 120000 }
+    }
+  ],
+  "links": [],
+  "hints": [
+    "Find the Java PID with `jps -l`, then inspect thread states and CPU times with `jstack <pid>` (or `jcmd <pid> Thread.print -l`) — look for the `RUNNABLE` worker thread with high `cpu=...ms`.",
+    "Alternatively, record a short Java Flight Recording with `jcmd <pid> JFR.start duration=5s filename=/tmp/cpu.jfr`, wait 6 seconds, and inspect with `jfr print --events jdk.ExecutionSample /tmp/cpu.jfr`."
+  ],
+  "walkthrough": "Run `jps -l` to get the PID of `metrics-service.jar`, then run `jstack <pid>` (or `jcmd <pid> JFR.start duration=5s filename=/tmp/cpu.jfr` followed by `jfr print --events jdk.ExecutionSample /tmp/cpu.jfr`). The `metrics-digest-worker` thread has high `cpu=...ms` and is `RUNNABLE` inside `com.reprobox.cpu.DigestWorker.recomputeDigest`. Submit `FLAG{recomputeDigest}`."
+}
