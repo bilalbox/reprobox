@@ -1,0 +1,67 @@
+{
+  "id": "04-longest-prefix-trap",
+  "order": 4,
+  "title": "The More-Specific Detour",
+  "track": "networking",
+  "difficulty": "intermediate",
+  "teaser": "A health check on the server subnet succeeds, yet the flag IP times out with no obvious bad route.",
+  "mission": "`curl http://10.0.20.10/health` returns `200 ok` immediately, yet `curl http://10.0.20.2/flag` hangs and never completes. You only have shell access to `client`. Diagnose why traffic to `10.0.20.2` takes a dead-end path and retrieve the flag.",
+  "flagFormat": "FLAG{...}",
+  "flagSha256": "cf80b18413d5e48fc12bb4e8e9543f37e0631bcf60ee338e76aa1dc3d49b5c80",
+  "defaultNodeId": "client",
+  "nodes": [
+    {
+      "id": "client",
+      "label": "client",
+      "role": "linux",
+      "ip": "10.0.10.2/24",
+      "vlanId": 10,
+      "setupCommands": [
+        "ip route replace 10.0.20.0/24 via 10.0.10.1 dev eth0.10",
+        "ip route replace 10.0.20.2/32 via 10.0.10.99 dev eth0.10 table 200",
+        "ip rule show | grep -q 'to 10.0.20.2 lookup 200' || ip rule add to 10.0.20.2/32 lookup 200 priority 100"
+      ]
+    },
+    {
+      "id": "router",
+      "label": "router",
+      "role": "linux",
+      "ip": "10.0.10.1/24",
+      "vlanId": 10,
+      "terminalLocked": true,
+      "setupCommands": [
+        "ip link show eth0.20 >/dev/null 2>&1 || ip link add link eth0 name eth0.20 type vlan id 20",
+        "ip link set eth0.20 up",
+        "ip addr replace 10.0.20.1/24 dev eth0.20",
+        "sysctl -w net.ipv4.ip_forward=1 >/dev/null"
+      ]
+    },
+    {
+      "id": "server",
+      "label": "server",
+      "role": "nginx",
+      "ip": "10.0.20.2/24",
+      "vlanId": 20,
+      "terminalLocked": true,
+      "uploads": [
+        { "asset": "setup-server.sh", "destPath": "/tmp/challenge/setup-server.sh" }
+      ],
+      "setupCommands": [
+        "ip addr replace 10.0.20.10/24 dev eth0.20",
+        "ip route replace default via 10.0.20.1 dev eth0.20",
+        "sh /tmp/challenge/setup-server.sh"
+      ],
+      "readiness": { "kind": "http", "url": "http://127.0.0.1/health", "expectBody": "ok" }
+    }
+  ],
+  "links": [
+    { "from": "client", "to": "router", "label": "VLAN 10 · 10.0.10.0/24" },
+    { "from": "router", "to": "server", "label": "VLAN 20 · 10.0.20.0/24" }
+  ],
+  "hints": [
+    "Run `tcpdump -ni eth0.10` while curling `10.0.20.10/health` vs `10.0.20.2/flag`. For `10.0.20.2`, notice `client` sends ARP requests for an unexpected next-hop (`10.0.10.99`) instead of the router (`10.0.10.1`).",
+    "Checking `ip route show` only displays the `main` routing table — ask the kernel for its real forwarding decision with `ip route get 10.0.20.2` vs `ip route get 10.0.20.10`.",
+    "The route lookup is landing in policy table `200`. Inspect `ip rule show` and `ip route show table 200`, then remove either the rule (`ip rule del priority 100`) or the `/32` override (`ip route del 10.0.20.2/32 table 200`) and retry `curl http://10.0.20.2/flag`."
+  ],
+  "walkthrough": "A policy routing rule at priority 100 directs traffic for `10.0.20.2/32` into routing table `200`, which sends it to a nonexistent gateway (`10.0.10.99`) instead of `router` (`10.0.10.1`). Confirm with `ip route get 10.0.20.2`, `ip rule show`, and `ip route show table 200`. Fix it with `ip rule del priority 100` (or `ip route del 10.0.20.2/32 table 200`), then run `curl http://10.0.20.2/flag`."
+}

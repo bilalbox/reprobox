@@ -1,0 +1,74 @@
+{
+  "id": "05-bgp-route-hijack",
+  "order": 5,
+  "title": "The Longer-Prefix Hijack",
+  "track": "networking",
+  "difficulty": "intermediate",
+  "teaser": "Traffic to the service prefix is captured by a rogue AS announcing a more-specific /25.",
+  "mission": "From `isp-edge` (AS `65001`), running `curl http://198.51.100.1/flag` returns `403 wrong origin (AS 65003)` instead of the flag served by legitimate `origin` (AS `65002`). Inspect BGP routing with `birdc`, filter out the hijacked route in `/etc/bird/bird.conf`, and retrieve the flag.",
+  "flagFormat": "FLAG{...}",
+  "flagSha256": "c72e19a74a831fd868ac7139c1a59f6196e9ddf69edfc41f6f013a67cfc8d3e4",
+  "defaultNodeId": "isp-edge",
+  "nodes": [
+    {
+      "id": "isp-edge",
+      "label": "isp-edge (AS65001)",
+      "role": "linux",
+      "ip": "10.0.10.1/24",
+      "vlanId": 10,
+      "uploads": [
+        { "asset": "setup-isp-edge.sh", "destPath": "/tmp/challenge/setup-isp-edge.sh" }
+      ],
+      "setupCommands": [
+        "ip link show eth0.20 >/dev/null 2>&1 || ip link add link eth0 name eth0.20 type vlan id 20",
+        "ip link set eth0.20 up",
+        "ip addr replace 10.0.20.1/24 dev eth0.20",
+        "sysctl -w net.ipv4.ip_forward=1 >/dev/null",
+        "sh /tmp/challenge/setup-isp-edge.sh"
+      ],
+      "readiness": { "kind": "tcp-listen", "port": 179 }
+    },
+    {
+      "id": "origin",
+      "label": "origin (AS65002)",
+      "role": "nginx",
+      "ip": "10.0.10.2/24",
+      "vlanId": 10,
+      "terminalLocked": true,
+      "uploads": [
+        { "asset": "setup-origin.sh", "destPath": "/tmp/challenge/setup-origin.sh" }
+      ],
+      "setupCommands": [
+        "ip addr replace 198.51.100.1/32 dev lo",
+        "sh /tmp/challenge/setup-origin.sh"
+      ],
+      "readiness": { "kind": "http", "url": "http://127.0.0.1/health", "expectBody": "ok" }
+    },
+    {
+      "id": "rogue",
+      "label": "rogue (AS65003)",
+      "role": "nginx",
+      "ip": "10.0.20.2/24",
+      "vlanId": 20,
+      "terminalLocked": true,
+      "uploads": [
+        { "asset": "setup-rogue.sh", "destPath": "/tmp/challenge/setup-rogue.sh" }
+      ],
+      "setupCommands": [
+        "ip addr replace 198.51.100.1/32 dev lo",
+        "sh /tmp/challenge/setup-rogue.sh"
+      ],
+      "readiness": { "kind": "http", "url": "http://127.0.0.1/health", "expectBody": "ok" }
+    }
+  ],
+  "links": [
+    { "from": "isp-edge", "to": "origin", "label": "VLAN 10 · eBGP 65001↔65002" },
+    { "from": "isp-edge", "to": "rogue", "label": "VLAN 20 · eBGP 65001↔65003" }
+  ],
+  "hints": [
+    "Run `birdc show protocols` and `birdc show route` on `isp-edge`. Both `to_origin` (AS `65002`) and `to_rogue` (AS `65003`) are Established.",
+    "Compare the two prefixes in `birdc show route`: `198.51.100.0/24` comes from AS `65002`, while `198.51.100.0/25` comes from AS `65003`. Because `/25` is more specific than `/24`, Longest Prefix Match sends `198.51.100.1` to `rogue` (confirm with `ip route get 198.51.100.1`).",
+    "Edit `/etc/bird/bird.conf` to reject `198.51.100.0/24+` (or specifically `198.51.100.0/25`) in the `to_rogue` `ipv4` import filter, then run `birdc configure`. (Or test quickly with `birdc disable to_rogue`.)"
+  ],
+  "walkthrough": "`rogue` (AS `65003`) performs a BGP sub-prefix hijack by announcing `198.51.100.0/25`, which beats `origin` (AS `65002`)'s legitimate `198.51.100.0/24` via Longest Prefix Match. Inspect with `birdc show route` and `ip route get 198.51.100.1`. On `isp-edge`, add `import filter { if net ~ [ 198.51.100.0/24+ ] then reject; accept; };` inside `protocol bgp to_rogue { ipv4 { ... }; }` in `/etc/bird/bird.conf`, run `birdc configure`, and retrieve the flag with `curl http://198.51.100.1/flag`."
+}

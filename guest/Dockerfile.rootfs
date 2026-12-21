@@ -5,6 +5,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     bash \
     bind9-dnsutils \
     binutils \
+    bird2 \
     busybox-static \
     ca-certificates \
     cpio \

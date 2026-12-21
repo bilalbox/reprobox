@@ -38,8 +38,9 @@
     { "from": "client", "to": "server", "label": "VLAN 1 · 10.0.1.0/24" }
   ],
   "hints": [
-    "Open the Packets drawer or run `tcpdump -ni eth0 host 10.0.1.2` while curling `/flag`. Notice the handshake succeeds, then large packets never arrive.",
-    "Probe the path MTU with `ping -M do -s 1400 10.0.1.2` vs smaller payload sizes (note ICMP overhead is 28 bytes). Lowering `eth0` MTU on `client` advertises a smaller TCP MSS."
+    "Open the Packets drawer or run `tcpdump -ni eth0 -v host 10.0.1.2` while curling `/flag`. Notice the handshake completes (advertising `mss 1460`) and `GET /flag` is sent, then nothing arrives — no RST and no ICMP error. That silence is the clue: small packets pass, while oversized response segments are silently dropped before reaching `client` or the capture.",
+    "When a link silently drops oversized packets without sending ICMP Fragmentation Needed, it's a PMTUD blackhole. Actively test what fits with the Don't Fragment bit set: try `ping -M do -s 1400 10.0.1.2` vs smaller sizes (IP + ICMP headers add 28 bytes to `-s`).",
+    "Binary-search the largest `-s` payload that replies, then add 28 bytes to get the path MTU. Lower `client`'s interface MTU with `ip link set dev eth0 mtu <value>` so TCP advertises a smaller MSS during the handshake, then retry `curl http://10.0.1.2/flag`."
   ],
   "walkthrough": "The L2 link silently drops frames whose IP payload exceeds 1200 bytes without sending ICMP Fragmentation Needed (a PMTUD blackhole). Probe with `ping -M do -s 1172 10.0.1.2` (succeeds) vs `-s 1173` (drops). Fix it on `client` with `ip link set dev eth0 mtu 1200`, then `curl http://10.0.1.2/flag | tail -n 5`."
 }
