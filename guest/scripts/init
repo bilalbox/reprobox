@@ -9,6 +9,8 @@ mount -t devpts devpts /dev/pts 2>/dev/null || true
 
 hostname "${LAB_HOSTNAME:-lab-node}"
 export PATH="/opt/jdk-slim/bin:${PATH}"
+# The host terminal is xterm.js, which speaks UTF-8.
+export TERM=xterm-256color LANG=C.UTF-8 EDITOR=vi VISUAL=vi PAGER=less
 ip link set lo up 2>/dev/null || true
 if ip link show eth0 >/dev/null 2>&1; then
   ip link set eth0 up 2>/dev/null || true
@@ -18,7 +20,22 @@ fi
 : > /run/sslkeylog.log
 export SSLKEYLOGFILE=/run/sslkeylog.log
 if [ -c /dev/ttyS1 ]; then
+  # Input on ttyS1 is the host terminal size; never echo it into the key log.
+  stty -F /dev/ttyS1 -echo 2>/dev/null || true
   (tail -n 0 -F /run/sslkeylog.log > /dev/ttyS1 2>/dev/null) &
+  # Host sends "<rows> <cols>" lines on resize and after every boot/reset.
+  # Resizing ttyS0 sends SIGWINCH to the foreground job, so vi and less redraw.
+  (
+    while true; do
+      while read -r rows cols; do
+        case "$rows:$cols" in
+          *[!0-9:]* | :* | *:) continue ;;
+        esac
+        stty -F /dev/ttyS0 rows "$rows" cols "$cols" 2>/dev/null || true
+      done < /dev/ttyS1
+      sleep 1
+    done
+  ) &
 fi
 
 # Lightweight telemetry loop (~2s) to ttyS2
@@ -65,6 +82,10 @@ if [ -x /opt/lab/scenario-boot.sh ]; then
 fi
 
 echo "LAB_READY" > /dev/ttyS0
+# A serial line reports no size, which breaks full-screen programs and line
+# editing; start at 80x24 until the host sends the real size. -ixon frees
+# Ctrl-S (readline's forward search) instead of freezing the terminal.
+stty -F /dev/ttyS0 rows 24 cols 80 -ixon 2>/dev/null || true
 while true; do
   setsid /bin/bash --login </dev/ttyS0 >/dev/ttyS0 2>&1 || true
 done

@@ -174,6 +174,13 @@ export default function App() {
     });
   }, []);
 
+  // Last size of each node's terminal, also sent to workers that start later.
+  const termSizesRef = useRef<Map<string, { rows: number; cols: number }>>(new Map());
+  const handleTerminalResize = useCallback((nodeId: string, rows: number, cols: number) => {
+    termSizesRef.current.set(nodeId, { rows, cols });
+    vmWorkersRef.current.get(nodeId)?.postMessage({ type: "resize", rows, cols });
+  }, []);
+
   // Initialize OPFS sync + L2 Switch worker
   useEffect(() => {
     const sw = new Worker(new URL("./workers/l2-switch.ts", import.meta.url), {
@@ -429,6 +436,8 @@ export default function App() {
       },
       [channel.port2],
     );
+    const size = termSizesRef.current.get(spec.id);
+    if (size) worker.postMessage({ type: "resize", ...size });
     return worker;
   }, []);
 
@@ -1236,6 +1245,7 @@ export default function App() {
           onSolved={handleSolveChallenge}
           onRegisterWriter={registerWriter}
           onTerminalInput={handleTerminalInput}
+          onTerminalResize={handleTerminalResize}
           onExportPcapng={() =>
             switchWorkerRef.current?.postMessage({ type: "export-pcapng" })
           }
@@ -1319,6 +1329,7 @@ export default function App() {
                     nodeId={node.id}
                     onRegisterWriter={registerWriter}
                     onInput={handleTerminalInput}
+                    onResize={handleTerminalResize}
                   />
                 </div>
               ))}

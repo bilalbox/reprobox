@@ -25,6 +25,8 @@ All guest state is in memory. Nothing in a VM survives these actions:
 
 The guest runs Debian (`debian:stable-slim`) on an x86-64 kernel (`guest/kernel.config`), with a slim jlink JDK 21 runtime at `/opt/jdk-slim`. That runtime includes `java.instrument` and `java.logging` for the TLS key-log agent, plus `jdk.jcmd`, `jdk.jfr` and `jdk.attach` for diagnostics. A RAM snapshot (`base.state`) and a disk image (`rootfs.img`) are built together and always ship as a pair.
 
+The shell runs on the serial line ttyS0 with `TERM=xterm-256color` and `LANG=C.UTF-8`. `vi` (vim-tiny) and `less` are installed. A serial line has no window size, so the browser sends `<rows> <cols>` lines on ttyS1's input and a reader in `guest/scripts/init` applies them with `stty`. Pastes arrive as plain typed input: xterm.js and readline both have bracketed paste turned off, because its `ESC[200~` markers turn into stray text over a serial line.
+
 The browser downloads the compressed images from the R2 bucket bound as `VM_IMAGES` through `worker/index.ts`. It verifies their SHA-256 against `artifacts/v2/manifest.json`, decompresses them and stores them in OPFS. After that first visit, nodes boot offline. If a newer release cannot be downloaded or stored, the app keeps using the previous one and says so.
 
 VMs read their disk from OPFS on demand instead of copying it into memory. A release stays on disk while any tab has a VM using it.
@@ -72,7 +74,7 @@ Set `GUEST_OUT_DIR` to run the guest tests that use `guest/vm-harness.mjs` again
 | Path | What |
 |---|---|
 | `src/App.tsx` | Workspace state, VM lifecycle, wiring |
-| `src/workers/vm-node.ts` | One v86 VM per worker; serial bridges for shell, TLS keys, telemetry and uploads |
+| `src/workers/vm-node.ts` | One v86 VM per worker; serial bridges for shell (UTF-8 input), TLS keys and terminal size (ttyS1), telemetry and uploads |
 | `src/workers/l2-switch.ts` | VLAN-aware learning switch, link impairments, capture and PCAPNG export |
 | `src/workers/opfs-store.ts`, `src/lib/artifact-store.ts` | Image download, verification and generation-based OPFS storage |
 | `src/flex/` | Sandbox segment allocation and guest interface commands |

@@ -39,6 +39,7 @@ interface ChallengeWorkspaceProps {
     writer: ((data: Uint8Array) => void) | null,
   ) => void;
   onTerminalInput: (nodeId: string, data: string) => void;
+  onTerminalResize: (nodeId: string, rows: number, cols: number) => void;
   onExportPcapng: () => void;
   onClearCapture: () => void;
 }
@@ -82,6 +83,7 @@ export function ChallengeWorkspace({
   onSolved,
   onRegisterWriter,
   onTerminalInput,
+  onTerminalResize,
   onExportPcapng,
   onClearCapture,
 }: ChallengeWorkspaceProps) {
@@ -402,6 +404,7 @@ export function ChallengeWorkspace({
                   nodeId={spec.id}
                   onRegisterWriter={onRegisterWriter}
                   onInput={onTerminalInput}
+                  onResize={onTerminalResize}
                 />
               </div>
             ))}

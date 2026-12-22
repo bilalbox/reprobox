@@ -24,6 +24,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     gzip \
     iproute2 \
     iputils-ping \
+    less \
     netcat-openbsd \
     nftables \
     nginx \
@@ -33,6 +34,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     socat \
     tcpdump \
     traceroute \
+    vim-tiny \
     zstd \
     && rm -rf /var/lib/apt/lists/*
 
@@ -107,6 +109,18 @@ RUN printf '#!/bin/sh\nexec /opt/jdk-slim/bin/java -XX:SharedArchiveFile=/opt/la
 RUN apt-get purge -y openjdk-21-jdk-headless binutils \
     && apt-get autoremove -y \
     && rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/* /usr/share/locale/*
+
+# Terminal comfort over the serial console (see also scripts/init):
+# - xterm.js no longer sends bracketed-paste markers; stop readline asking for
+#   them so its output carries no mode toggles either.
+# - vim-tiny as vi: Debian starts it vi-compatible, where arrow keys in insert
+#   mode type letters and backspace stops at the insert point.
+RUN printf '\n# Reprobox: pastes arrive as plain typed input\nset enable-bracketed-paste off\n' >> /etc/inputrc \
+    && printf '%s\n' '" Reprobox: friendlier vi over a serial console' \
+         'set nocompatible' 'set backspace=indent,eol,start' 'set showmode' 'set ruler' \
+         > /etc/vim/vimrc.tiny \
+    && test "$(readlink -f /usr/bin/vi)" = /usr/bin/vim.tiny \
+    && command -v less
 
 # Create tiny busybox initramfs for read-only rootfs + tmpfs overlayfs
 COPY scripts/initramfs-init /tmp/initramfs/init

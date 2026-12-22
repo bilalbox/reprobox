@@ -4,6 +4,12 @@ import { MAX_UPLOAD_BYTES, buildUploadFrame } from "../lib/upload-frame.ts";
 import { SerialInputGate, joinShellCommands } from "../flex/interfaces.ts";
 import { openActivePair, type LockManagerLike } from "../lib/artifact-store.ts";
 import { PhaseOutputParser, renderPhaseCommand, type PhaseEnd } from "../challenges/provision.ts";
+import {
+  encodeTerminalInput,
+  isKeyLogLine,
+  terminalSizeLine,
+  type TerminalSize,
+} from "../lib/terminal.ts";
 
 export interface NodeTelemetry {
   host: string;
@@ -31,6 +37,8 @@ export type VmNodeRequest =
       switchPort: MessagePort;
     }
   | { type: "serial0-input"; data: string }
+  /** Terminal size in character cells; applied to the guest's ttyS0 now and after every boot/reset. */
+  | { type: "resize"; rows: number; cols: number }
   /** Runs one marked shell command after the bootstrap; answers phase-done/phase-error. */
   | { type: "run-phase"; id: string; command: string; timeoutMs: number }
   /** Ends a challenge's setup: optionally clears the screen, then lets typed input through. */
@@ -113,6 +121,19 @@ let activeTransferTotal = 0;
 let uploadResolve: ((line: string) => void) | null = null;
 let uploadReject: ((err: Error) => void) | null = null;
 let s3Line = "";
+/** Latest terminal size from the UI; re-sent after restores, which bring back the snapshot's size. */
+let terminalSize: TerminalSize | null = null;
+
+/** Types `data` on ttyS0 as UTF-8. */
+function sendSerial0(vm: InstanceType<typeof V86> | null, data: string): void {
+  vm?.serial_send_bytes(0, encodeTerminalInput(data));
+}
+
+/** Tells the guest's ttyS1 reader the terminal size (it runs stty on ttyS0). */
+function sendTerminalSize(vm: InstanceType<typeof V86> | null): void {
+  const line = terminalSize && terminalSizeLine(terminalSize);
+  if (vm && line) vm.serial_send_bytes(1, line);
+}
 
 
 /**
@@ -200,7 +221,7 @@ function attachListeners(vm: InstanceType<typeof V86>): void {
     if (ch === "\n") {
       const trimmed = s1Line.trim();
       s1Line = "";
-      if (trimmed) {
+      if (isKeyLogLine(trimmed)) {
         postMessage({ type: "keylog", nodeId, lines: [trimmed] } satisfies VmNodeEvent);
       }
     } else if (ch !== "\r") {
@@ -288,7 +309,7 @@ function pumpPhases(): void {
   if (!next) return;
   startPhase(next.id, next.timeoutMs);
   // Sent directly: typed input stays held behind the gate meanwhile.
-  emulator.serial0_send(`${renderPhaseCommand(next.id, next.command)}\n`);
+  sendSerial0(emulator, `${renderPhaseCommand(next.id, next.command)}\n`);
 }
 
 function cancelPhases(reason: string): void {
@@ -325,7 +346,7 @@ function flushBootstrap(vm: InstanceType<typeof V86>): void {
   const pending = pendingBootstrap;
   pendingBootstrap = null;
   if (!pending) return;
-  const send = (data: string) => vm.serial0_send(data);
+  const send = (data: string) => sendSerial0(vm, data);
 
   const cmds: string[] = [];
   if (pending.hostname) {
@@ -578,6 +599,7 @@ async function bootNode(msg: Extract<VmNodeRequest, { type: "boot" }>): Promise<
   vm.add_listener("emulator-started", () => {
     const bootMs = Math.round(performance.now() - bootStartedAt);
     postMessage({ type: "ready", nodeId, bootMs } satisfies VmNodeEvent);
+    sendTerminalSize(vm);
     flushBootstrap(vm);
   });
 }
@@ -603,13 +625,16 @@ self.onmessage = async (event: MessageEvent<VmNodeRequest>) => {
     if (msg.type === "boot") {
       await bootNode(msg);
     } else if (msg.type === "serial0-input") {
-      inputGate.submit(msg.data, (data) => emulator?.serial0_send(data));
+      inputGate.submit(msg.data, (data) => sendSerial0(emulator, data));
+    } else if (msg.type === "resize") {
+      terminalSize = { rows: msg.rows, cols: msg.cols };
+      sendTerminalSize(emulator);
     } else if (msg.type === "run-phase") {
       phaseQueue.push({ id: msg.id, command: msg.command, timeoutMs: msg.timeoutMs });
       pumpPhases();
     } else if (msg.type === "release-input") {
       holdInput = false;
-      const send = (data: string) => emulator?.serial0_send(data);
+      const send = (data: string) => sendSerial0(emulator, data);
       if (msg.clearScreen) send("clear\n");
       inputGate.release(send);
     } else if (msg.type === "reset") {
