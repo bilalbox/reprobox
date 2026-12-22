@@ -15,6 +15,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { extname, join, resolve, sep } from "node:path";
 import { chromium } from "playwright";
+import { IMAGE_FORMAT } from "../../src/lib/artifact-url.ts";
 
 const ROOT = resolve(import.meta.dirname, "../..");
 const CLIENT_DIR = resolve(process.env.CLIENT_DIR ?? join(ROOT, ".cloudflare/output/v1/workers/default/assets"));
@@ -42,7 +43,7 @@ for (const [dir, what] of [[CLIENT_DIR, "client build (run npm run build)"], [AR
   if (!existsSync(dir)) fail("setup", `missing ${what}: ${dir}`);
 }
 for (const f of ["manifest.json", "base.state.zst", "rootfs.img.zst"]) {
-  if (!existsSync(join(ARTIFACTS_DIR, f))) fail("setup", `missing ${f} in ${ARTIFACTS_DIR}`);
+  if (!existsSync(join(ARTIFACTS_DIR, IMAGE_FORMAT, f))) fail("setup", `missing ${IMAGE_FORMAT}/${f} in ${ARTIFACTS_DIR}`);
 }
 
 function safeJoin(base, urlPath) {

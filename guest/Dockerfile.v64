@@ -1,4 +1,4 @@
-FROM rust:slim AS v64-builder
+FROM rust:slim@sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819 AS v64-builder
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -18,9 +18,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 RUN rustup target add wasm32-unknown-unknown
 
-ARG V64_BRANCH=master
+# The commit src/vendor/v64 and public/v64 were built from. After changing it,
+# rebuild, replace both copies and regenerate the guest snapshot.
+ARG V64_REF=b16a7398783f2b922a9720c494e6bea20cd03833
 WORKDIR /src
-RUN git clone --depth 1 --branch "${V64_BRANCH}" https://github.com/speedyHKjournalist/v64.git v64
+RUN git init -q v64 \
+    && git -C v64 fetch -q --depth 1 https://github.com/speedyHKjournalist/v64.git "${V64_REF}" \
+    && git -C v64 checkout -q FETCH_HEAD
 
 WORKDIR /src/v64
 ENV HOST_CC=clang CC_HOST=clang

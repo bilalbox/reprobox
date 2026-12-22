@@ -1,4 +1,14 @@
-FROM debian:stable-slim AS rootfs-builder
+FROM debian:stable-slim@sha256:09afc6087a444deec19abd798c3329eb75ced50e45e37455e4fe638ef4bc84db AS rootfs-builder
+
+# Inputs are pinned so a rebuild gives the same packages: the base image by digest
+# and apt by snapshot date. To update, bump both together and rerun the guest tests.
+ARG DEBIAN_SNAPSHOT=20261221T000000Z
+RUN rm -f /etc/apt/sources.list.d/* \
+    && for r in "debian stable" "debian stable-updates" "debian-security stable-security"; do \
+         set -- $r; \
+         echo "deb [check-valid-until=no] http://snapshot.debian.org/archive/$1/${DEBIAN_SNAPSHOT} $2 main"; \
+       done > /etc/apt/sources.list \
+    && printf 'Acquire::Retries "5";\n' > /etc/apt/apt.conf.d/80-retries
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -26,23 +36,28 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     zstd \
     && rm -rf /var/lib/apt/lists/*
 
-# Build slim JDK 21 runtime
+# Build slim JDK 21 runtime. The default CDS archive roughly halves the start
+# time of every JDK tool in the emulated guest (jlink omits it unless asked).
 RUN jlink \
     --strip-debug \
     --compress=zip-6 \
     --no-header-files \
     --no-man-pages \
+    --generate-cds-archive \
     --add-modules java.base,java.instrument,java.logging,java.net.http,jdk.httpserver,jdk.crypto.ec,jdk.jcmd,jdk.jfr,jdk.attach \
     --output /opt/jdk-slim \
+    && test -s /opt/jdk-slim/lib/server/classes.jsa \
     && /opt/jdk-slim/bin/java --list-modules | grep -q '^java.instrument@' \
     && /opt/jdk-slim/bin/java --list-modules | grep -q '^java.logging@' \
     && /opt/jdk-slim/bin/java --list-modules | grep -q '^jdk.jcmd@' \
     && /opt/jdk-slim/bin/java --list-modules | grep -q '^jdk.jfr@'
 
 # Fetch extract-tls-secrets (jSSLKeyLog-compatible Java agent for TLS 1.2 & 1.3)
-RUN mkdir -p /opt/lab/classes /opt/lab/certs \
+ARG TLS_AGENT_SHA256=61ed4b679700a5e32433fda1a15bf843efd86b53954f63f661d2f6295f28a208
+RUN mkdir -p /opt/lab/certs \
     && curl -fsSL "https://repo1.maven.org/maven2/name/neykov/extract-tls-secrets/4.0.0/extract-tls-secrets-4.0.0.jar" \
        -o /opt/lab/jSSLKeyLog.jar \
+    && echo "${TLS_AGENT_SHA256}  /opt/lab/jSSLKeyLog.jar" | sha256sum -c - \
     && /opt/jdk-slim/bin/java -javaagent:/opt/lab/jSSLKeyLog.jar=/tmp/agent-check.log -version \
     && rm -f /tmp/agent-check.log
 
@@ -61,19 +76,27 @@ RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev \
 
 RUN chmod +x /opt/lab/gen-certs.sh /opt/lab/init /opt/lab/upload-recv \
     && /opt/lab/gen-certs.sh /opt/lab/certs \
-    && javac --release 21 -d /opt/lab/classes /opt/lab/LabServer.java \
-    && rm -f /opt/lab/LabServer.java
+    && javac --release 21 -d /tmp/lab-classes /opt/lab/LabServer.java \
+    && jar --create --file /opt/lab/lab-server.jar -C /tmp/lab-classes . \
+    && rm -rf /opt/lab/LabServer.java /tmp/lab-classes
 
-# Pre-generate AppCDS archive using the slim JDK
+# Pre-generate AppCDS archive using the slim JDK. CDS only accepts JARs on the
+# class path (never a directory). The final check fails the build if no archive
+# was written, instead of shipping an image that silently starts slowly.
 RUN /opt/jdk-slim/bin/java \
     -XX:ArchiveClassesAtExit=/opt/lab/lab.jsa \
     -XX:TieredStopAtLevel=1 -XX:+UseSerialGC -Xms64m -Xmx256m \
     -Dlab.http.port=18080 -Dlab.https.port=18443 \
-    -cp /opt/lab/classes LabServer & \
-    PID=$!; sleep 2; kill $PID; wait $PID || true
+    -cp /opt/lab/lab-server.jar LabServer >/tmp/cds.log 2>&1 & \
+    PID=$!; \
+    for i in $(seq 60); do curl -fsk https://127.0.0.1:18443/health >/dev/null && break; sleep 0.5; done; \
+    curl -fs http://127.0.0.1:18080/health >/dev/null; \
+    kill $PID; wait $PID; \
+    test -s /opt/lab/lab.jsa || { cat /tmp/cds.log; exit 1; }; \
+    rm -f /tmp/cds.log
 
 # Convenience wrapper to launch LabServer with AppCDS + jSSLKeyLog
-RUN printf '#!/bin/sh\nexec /opt/jdk-slim/bin/java -XX:SharedArchiveFile=/opt/lab/lab.jsa -XX:TieredStopAtLevel=1 -XX:+UseSerialGC -Xms64m -Xmx256m -javaagent:/opt/lab/jSSLKeyLog.jar=/run/sslkeylog.log -cp /opt/lab/classes LabServer "$@"\n' > /opt/lab/start-server.sh \
+RUN printf '#!/bin/sh\nexec /opt/jdk-slim/bin/java -XX:SharedArchiveFile=/opt/lab/lab.jsa -XX:TieredStopAtLevel=1 -XX:+UseSerialGC -Xms64m -Xmx256m -javaagent:/opt/lab/jSSLKeyLog.jar=/run/sslkeylog.log -cp /opt/lab/lab-server.jar LabServer "$@"\n' > /opt/lab/start-server.sh \
     && chmod +x /opt/lab/start-server.sh \
     && printf 'export PATH="/opt/jdk-slim/bin:$PATH"\n' > /etc/profile.d/lab-jdk.sh \
     && for b in java jcmd jstack jstat jps jfr keytool; do \

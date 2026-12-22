@@ -5,6 +5,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { V86 } from "../src/vendor/v64/libv86.mjs";
+import { openDiskFile } from "./node-file-reader.mjs";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const V64_DIR = resolve(ROOT, "src/vendor/v64");
@@ -21,7 +22,7 @@ export function requireImages() {
   if (missing.length) {
     throw new Error(
       `Missing guest image(s) ${missing.join(", ")} in ${OUT_DIR}. ` +
-        "Build them with the Docker commands in plans/001-test-baseline.md.",
+        "Build them with the commands in README.md, \"Guest tests and images\".",
     );
   }
 }
@@ -30,7 +31,6 @@ let cachedImages = null;
 export function loadImages() {
   requireImages();
   cachedImages ??= {
-    rootfs: readFileSync(resolve(OUT_DIR, "rootfs.img")),
     state: readFileSync(resolve(OUT_DIR, "base.state")),
   };
   return cachedImages;
@@ -57,7 +57,7 @@ export async function restoreVm(t, { startTimeoutMs = 30_000 } = {}) {
     memory_size: 384 * 1024 * 1024,
     bios: { buffer: toArrayBuffer(readFileSync(resolve(V64_DIR, "bios/seabios.bin"))) },
     vga_bios: { buffer: toArrayBuffer(readFileSync(resolve(V64_DIR, "bios/vgabios.bin"))) },
-    hda: { buffer: toArrayBuffer(images.rootfs) },
+    hda: { buffer: await openDiskFile(resolve(OUT_DIR, "rootfs.img")), async: true },
     initial_state: { buffer: toArrayBuffer(images.state) },
     uart1: true,
     uart2: true,

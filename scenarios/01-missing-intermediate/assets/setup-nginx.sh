@@ -33,7 +33,25 @@ openssl x509 -req -in /tmp/server.csr \
   -CA /etc/nginx/certs/inter-ca.crt -CAkey /etc/nginx/certs/inter-ca.key -CAcreateserial \
   -out /etc/nginx/certs/server.crt -days 365 -extfile /tmp/server.ext 2>/dev/null
 
-printf "FLAG{tls_chain_needs_intermediate}\n" > /srv/flag.txt
+# /flag is answered by a small checker that releases the flag only while strict
+# verification of https://lab.local/ succeeds, so reading files on this node or
+# using `curl -k` does not skip the exercise.
+cat > /usr/local/sbin/flag-gate <<'GATE'
+#!/bin/sh
+cr=$(printf '\r')
+while IFS= read -r line; do [ -n "${line%"$cr"}" ] || break; done
+if env -u SSLKEYLOGFILE curl -s -o /dev/null --max-time 5 --cacert /opt/lab/certs/ca.crt \
+  --resolve lab.local:443:127.0.0.1 https://lab.local/; then
+  status="200 OK"
+  body=$(printf %s RkxBR3t0bHNfY2hhaW5fbmVlZHNfaW50ZXJtZWRpYXRlfQ== | base64 -d)
+else
+  status="403 Forbidden"
+  body="flag withheld: https://lab.local/ still fails strict certificate verification"
+fi
+printf 'HTTP/1.0 %s\r\nContent-Type: text/plain\r\n\r\n%s\n' "$status" "$body"
+GATE
+chmod 700 /usr/local/sbin/flag-gate
+socat TCP-LISTEN:9000,bind=127.0.0.1,reuseaddr,fork EXEC:/usr/local/sbin/flag-gate >/dev/null 2>&1 &
 
 cat > /etc/nginx/nginx.conf <<'EOF'
 worker_processes 1;
@@ -49,8 +67,7 @@ http {
     ssl_certificate_key /etc/nginx/certs/server.key;
 
     location = /flag {
-      default_type text/plain;
-      alias /srv/flag.txt;
+      proxy_pass http://127.0.0.1:9000;
     }
 
     location / {

@@ -181,17 +181,38 @@ class FakeDir {
   }
 }
 
-/** Web Locks subset: shared/exclusive, FIFO. Records grant order. */
+/**
+ * Web Locks subset: shared/exclusive per name, FIFO, `ifAvailable`. `log`
+ * records grant order for the main store lock (every name without a "/").
+ */
 export class FakeLocks {
   constructor() {
-    this.active = { exclusive: false, shared: 0 };
-    this.waiting = [];
+    this.queues = new Map();
     this.log = [];
   }
 
-  request(name, { mode }, callback) {
+  request(name, { mode, ifAvailable = false }, callback) {
+    let queue = this.queues.get(name);
+    if (!queue) this.queues.set(name, (queue = new LockQueue(name.includes("/") ? [] : this.log)));
+    return queue.request(mode, ifAvailable, callback);
+  }
+}
+
+class LockQueue {
+  constructor(log) {
+    this.active = { exclusive: false, shared: 0 };
+    this.waiting = [];
+    this.log = log;
+  }
+
+  request(mode, ifAvailable, callback) {
     return new Promise((resolve, reject) => {
-      this.waiting.push({ mode, callback, resolve, reject });
+      const busy = this.active.exclusive || this.waiting.length > 0 || (mode === "exclusive" && this.active.shared > 0);
+      if (ifAvailable && busy) {
+        Promise.resolve(null).then(callback).then(resolve, reject);
+        return;
+      }
+      this.waiting.push({ mode, callback: () => callback({ mode }), resolve, reject });
       this.pump();
     });
   }

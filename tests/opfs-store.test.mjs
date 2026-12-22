@@ -7,10 +7,11 @@ import {
   buildRecord,
   findActiveGeneration,
   parseRecord,
-  readActivePair,
+  openActivePair,
   validateManifest,
   writeFileFully,
 } from "../src/lib/artifact-store.ts";
+import { IMAGE_FORMAT, MANIFEST_URL } from "../src/lib/artifact-url.ts";
 import { CrashError, FakeLocks, FakeOpfs, openOpfsWorker } from "./fixtures/opfs.mjs";
 
 const sha = (b) => createHash("sha256").update(b).digest("hex");
@@ -44,10 +45,10 @@ function network(initial) {
     if (!net.online) throw new TypeError("Failed to fetch");
     const u = new URL(String(url), "https://lab.test");
     assert.equal(u.host, "lab.test", "requests must stay on the app origin");
-    if (u.pathname === "/artifacts/manifest.json") {
+    if (u.pathname === MANIFEST_URL) {
       return new Response(JSON.stringify(net.current.manifest));
     }
-    const key = u.pathname.slice("/artifacts/".length);
+    const key = u.pathname.slice(`/artifacts/${IMAGE_FORMAT}/`.length);
     const body = net.override?.(key, init.cache, u) ?? net.current.files[key];
     if (!body) return new Response("missing", { status: 404 });
     return new Response(body);
@@ -64,8 +65,16 @@ async function setup(t, rel = A) {
 }
 
 async function activePair(fs, locks) {
-  const pair = await readActivePair(fs.root, locks);
-  return { state: new Uint8Array(pair.state), rootfs: new Uint8Array(pair.rootfs), sequence: pair.sequence };
+  const pair = await openActivePair(fs.root, locks);
+  try {
+    return {
+      state: new Uint8Array(await pair.state.arrayBuffer()),
+      rootfs: new Uint8Array(await pair.rootfs.arrayBuffer()),
+      sequence: pair.sequence,
+    };
+  } finally {
+    pair.release();
+  }
 }
 
 function assertPairIs(pair, rel) {
@@ -131,8 +140,8 @@ test("first sync installs A with revalidated manifest and digest URLs", async (t
   assert.deepEqual(
     imageRequests(net).map((r) => r.url).sort(),
     [
-      `/artifacts/base.state.zst?sha256=${A.manifest.artifacts["base.state.zst"].sha256}`,
-      `/artifacts/rootfs.img.zst?sha256=${A.manifest.artifacts["rootfs.img.zst"].sha256}`,
+      `/artifacts/${IMAGE_FORMAT}/base.state.zst?sha256=${A.manifest.artifacts["base.state.zst"].sha256}`,
+      `/artifacts/${IMAGE_FORMAT}/rootfs.img.zst?sha256=${A.manifest.artifacts["rootfs.img.zst"].sha256}`,
     ],
   );
 });
@@ -169,16 +178,39 @@ test("stale bytes on B's first attempt are retried once bypassing the cache", as
   );
 });
 
-test("persistent mismatch is fatal, writes nothing and keeps A", async (t) => {
+test("persistent mismatch writes nothing, keeps A usable and reports the failed update", async (t) => {
   const { fs, locks, net, worker } = await setup(t);
   await worker.request({ type: "sync" });
   const before = fs.paths();
   net.current = B;
   net.override = (key) => A.files[key];
   const result = await worker.request({ type: "sync" });
+  assert.equal(result.type, "ready", "the previous release still unlocks the app");
+  assert.match(result.updateError, /SHA-256 mismatch/);
+  assert.deepEqual(fs.paths(), before, "no staging left and no bytes for the rejected object");
+  assertPairIs(await activePair(fs, locks), A);
+  // The next sync retries and clears the warning.
+  net.override = null;
+  assert.equal((await worker.request({ type: "sync" })).updateError, undefined);
+  assertPairIs(await activePair(fs, locks), B);
+});
+
+test("persistent mismatch without a previous release is fatal", async (t) => {
+  const { fs, net, worker } = await setup(t, B);
+  net.override = (key) => A.files[key];
+  const result = await worker.request({ type: "sync" });
   assert.equal(result.type, "error");
   assert.match(result.message, /SHA-256 mismatch/);
-  assert.deepEqual(fs.paths(), before, "no staging left and no bytes for the rejected object");
+  assert.deepEqual(fs.paths(), []);
+});
+
+test("a failed download during an update keeps the previous release usable", async (t) => {
+  const { fs, locks, net, worker } = await setup(t);
+  await worker.request({ type: "sync" });
+  net.current = { ...B, files: { "base.state.zst": B.files["base.state.zst"] } }; // rootfs 404s
+  const result = await worker.request({ type: "sync" });
+  assert.equal(result.type, "ready");
+  assert.match(result.updateError, /HTTP 404/);
   assertPairIs(await activePair(fs, locks), A);
 });
 
@@ -196,43 +228,22 @@ test("offline without a trustworthy pair asks to reconnect", async (t) => {
   const result = await worker.request({ type: "sync" });
   assert.equal(result.type, "error");
   assert.match(result.message, /Reconnect/);
-  await assert.rejects(readActivePair(fs.root, locks), /Reconnect/);
+  await assert.rejects(openActivePair(fs.root, locks), /Reconnect/);
 });
 
-async function writeLegacy(fs, rel, { sidecarFor = rel } = {}) {
-  const lab = await fs.root.getDirectoryHandle(OPFS_DIR, { create: true });
-  for (const [file, data] of [["base.state", rel.state], ["rootfs.img", rel.rootfs]]) {
-    const h = await lab.getFileHandle(file, { create: true });
-    h.data = data.slice();
-    const s = await lab.getFileHandle(`${file}.sha256`, { create: true });
-    s.data = new TextEncoder().encode(sidecarFor.manifest.artifacts[`${file}.zst`].sha256);
-  }
-}
-
-test("legacy files are retained offline and never booted unverified", async (t) => {
+test("the cache of an older image format is replaced, not booted", async (t) => {
   const { fs, locks, net, worker } = await setup(t);
-  await writeLegacy(fs, A);
+  const old = await fs.root.getDirectoryHandle("net-jvm-lab-v1", { create: true });
+  (await old.getFileHandle("base.state", { create: true })).data = A.state.slice();
+
   net.online = false;
   assert.equal((await worker.request({ type: "sync" })).type, "error");
-  assert.ok(fs.paths().includes(`${OPFS_DIR}/base.state`), "legacy retained");
-  await assert.rejects(readActivePair(fs.root, locks), /Reconnect/);
-});
+  assert.ok(fs.paths().includes("net-jvm-lab-v1/base.state"), "kept while nothing can replace it");
 
-test("matching legacy files are promoted online without a download", async (t) => {
-  const { fs, locks, net, worker } = await setup(t);
-  await writeLegacy(fs, A);
+  net.online = true;
   assert.equal((await worker.request({ type: "sync" })).type, "ready");
-  assert.equal(imageRequests(net).length, 0);
   assertPairIs(await activePair(fs, locks), A);
-});
-
-test("mismatched legacy files are re-fetched and then removed", async (t) => {
-  const { fs, locks, worker, net } = await setup(t, B);
-  await writeLegacy(fs, A);
-  assert.equal((await worker.request({ type: "sync" })).type, "ready");
-  assert.equal(imageRequests(net).length, 2);
-  assertPairIs(await activePair(fs, locks), B);
-  assert.ok(!fs.paths().includes(`${OPFS_DIR}/base.state`));
+  assert.ok(!fs.paths().some((path) => path.startsWith("net-jvm-lab-v1")));
 });
 
 for (const [label, crash] of [
@@ -271,8 +282,8 @@ test("quota refusal cleans only this attempt and leaves A usable", async (t) => 
   net.current = B;
   fs.faults.quotaBytes = fs.usedBytes() + 4000;
   const result = await worker.request({ type: "sync" });
-  assert.equal(result.type, "error");
-  assert.match(result.message, /quota/i);
+  assert.equal(result.type, "ready");
+  assert.match(result.updateError, /quota/i);
   assert.deepEqual(fs.paths(), before);
   assertPairIs(await activePair(fs, locks), A);
 });
@@ -282,7 +293,32 @@ test("explicit clear removes the cache", async (t) => {
   await worker.request({ type: "sync" });
   assert.equal((await worker.request({ type: "clear" })).type, "cleared");
   assert.deepEqual(fs.paths(), []);
-  await assert.rejects(readActivePair(fs.root, locks), /Reconnect/);
+  await assert.rejects(openActivePair(fs.root, locks), /Reconnect/);
+});
+
+test("releases read by a running VM survive cleanup and clear until released", async (t) => {
+  const { fs, locks, net, worker } = await setup(t);
+  const C = release(3, 3200, 5400);
+  const D = release(4, 3300, 5600);
+  await worker.request({ type: "sync" });
+  const vm = await openActivePair(fs.root, locks);
+  const records = () => fs.paths().filter((p) => p.endsWith("complete.json")).length;
+  for (const next of [B, C]) {
+    net.current = next;
+    assert.equal((await worker.request({ type: "sync" })).type, "ready");
+  }
+  assert.equal(records(), 3, "A is beyond the retention limit but still in use");
+  await worker.request({ type: "clear" });
+  assert.equal(records(), 1, "clear leaves only the generation in use");
+
+  vm.release();
+  await new Promise((r) => setImmediate(r));
+  for (const next of [B, C, D]) {
+    net.current = next;
+    await worker.request({ type: "sync" });
+  }
+  assert.equal(records(), 2, "A is removed once no VM uses it");
+  assertPairIs(await activePair(fs, locks), D);
 });
 
 test("two tabs syncing at once serialize; the second skips the download", async (t) => {
@@ -323,7 +359,7 @@ test("missing Web Locks support is reported, not raced", async (t) => {
   const result = await worker.request({ type: "sync" });
   assert.equal(result.type, "error");
   assert.match(result.message, /Web Locks/);
-  await assert.rejects(readActivePair(fs.root, undefined), /Web Locks/);
+  await assert.rejects(openActivePair(fs.root, undefined), /Web Locks/);
 });
 
 test("findActiveGeneration ignores sizes that disagree with the record", async (t) => {

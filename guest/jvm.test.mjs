@@ -22,7 +22,7 @@ test("Sandbox JVM template serves HTTP and verified TLS with key logging", { tim
 
   const modules = await console.run(
     "/opt/jdk-slim/bin/java --list-modules | grep -c '^java.instrument@'",
-    { phase: "runtime module list" },
+    { phase: "runtime module list", timeoutMs: 60_000 },
   );
   assert.deepEqual(modules.output, ["1"], "java.instrument module missing from slim runtime");
 

@@ -16,6 +16,7 @@
       "role": "linux",
       "ip": "10.0.10.2/24",
       "vlanId": 10,
+      "requires": ["curl", "ip", "tcpdump"],
       "setupCommands": [
         "ip route replace 10.0.20.0/24 via 10.0.10.1 dev eth0.10",
         "ip route replace 10.0.20.2/32 via 10.0.10.99 dev eth0.10 table 200",
@@ -28,6 +29,7 @@
       "role": "linux",
       "ip": "10.0.10.1/24",
       "vlanId": 10,
+      "requires": ["ip", "sysctl"],
       "terminalLocked": true,
       "setupCommands": [
         "ip link show eth0.20 >/dev/null 2>&1 || ip link add link eth0 name eth0.20 type vlan id 20",
@@ -42,6 +44,7 @@
       "role": "nginx",
       "ip": "10.0.20.2/24",
       "vlanId": 20,
+      "requires": ["curl", "ip", "nginx"],
       "terminalLocked": true,
       "uploads": [
         { "asset": "setup-server.sh", "destPath": "/tmp/challenge/setup-server.sh" }

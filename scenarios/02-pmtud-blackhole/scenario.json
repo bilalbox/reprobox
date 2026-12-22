@@ -16,6 +16,7 @@
       "role": "linux",
       "ip": "10.0.1.1/24",
       "vlanId": 1,
+      "requires": ["curl", "ip", "ping", "tcpdump"],
       "impairment": { "linkUp": true, "mtuClamp": 1200 },
       "setupCommands": []
     },
@@ -25,6 +26,7 @@
       "role": "nginx",
       "ip": "10.0.1.2/24",
       "vlanId": 1,
+      "requires": ["curl", "nginx"],
       "terminalLocked": true,
       "impairment": { "linkUp": true, "mtuClamp": 1200 },
       "uploads": [

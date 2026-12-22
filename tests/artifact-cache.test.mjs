@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { artifactUrl } from "../src/lib/artifact-url.ts";
+import { IMAGE_FORMAT, artifactUrl } from "../src/lib/artifact-url.ts";
 
 const { default: worker } = await import("../worker/index.ts");
 
@@ -87,7 +87,7 @@ test("missing object and missing key", async () => {
 test("artifact URLs carry the digest and differ per release", () => {
   const a = artifactUrl("rootfs.img.zst", "a".repeat(64));
   const b = artifactUrl("rootfs.img.zst", "b".repeat(64));
-  assert.equal(a, `/artifacts/rootfs.img.zst?sha256=${"a".repeat(64)}`);
+  assert.equal(a, `/artifacts/${IMAGE_FORMAT}/rootfs.img.zst?sha256=${"a".repeat(64)}`);
   assert.notEqual(a, b);
   assert.throws(() => artifactUrl("rootfs.img.zst", "xyz"), /SHA-256/);
   assert.throws(() => artifactUrl("../x", "a".repeat(64)), /key/);

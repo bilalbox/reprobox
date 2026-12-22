@@ -16,6 +16,7 @@
       "role": "jvm",
       "ip": "10.0.1.1/24",
       "vlanId": 1,
+      "requires": ["curl", "java", "jcmd", "jps", "jstat"],
       "uploads": [
         { "asset": "billing-service.jar", "destPath": "/tmp/challenge/billing-service.jar" },
         { "asset": "setup-app.sh", "destPath": "/tmp/challenge/setup-app.sh" }
@@ -27,7 +28,7 @@
   "links": [],
   "hints": [
     "Find the Java PID with `jps -l` and watch Old-Gen occupancy climb with `jstat -gcutil <pid> 1000`.",
-    "Run `jcmd <pid> GC.class_histogram | head -n 20` to see which `[B` (byte[]) and `com.reprobox.leak.*` class instances are accumulating."
+    "Run `jcmd <pid> GC.class_histogram | head -n 20` a few times: `[B` (byte[]) keeps growing. Something must be holding those arrays, so filter for the application's own classes with `| grep com.reprobox` and see which instance count climbs with it."
   ],
-  "walkthrough": "Run `jps -l` to get the PID of `billing-service.jar`, observe Old-Gen climbing in `jstat -gcutil <pid> 1000`, then inspect live objects with `jcmd <pid> GC.class_histogram | head -n 20`. Alongside `[B` (64 KB arrays), `com.reprobox.leak.InvoiceCacheEntry` grows steadily. Submit `FLAG{InvoiceCacheEntry}`."
+  "walkthrough": "Run `jps -l` to get the PID of `billing-service.jar`, observe Old-Gen climbing in `jstat -gcutil <pid> 1000`, then compare two runs of `jcmd <pid> GC.class_histogram | grep com.reprobox`. As `[B` (the 64 KB arrays) grows, so does the instance count of `com.reprobox.leak.InvoiceCacheEntry`. Submit `FLAG{InvoiceCacheEntry}`."
 }

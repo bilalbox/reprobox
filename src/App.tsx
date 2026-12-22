@@ -81,7 +81,7 @@ export default function App() {
   );
   const [opfsState, setOpfsState] = useState<
     | { status: "syncing"; detail: string; pct: number }
-    | { status: "ready"; cachedArtifacts: string[] }
+    | { status: "ready"; cachedArtifacts: string[]; updateError?: string }
     | { status: "error"; message: string }
   >({ status: "syncing", detail: "Checking OPFS cache...", pct: 0 });
 
@@ -219,7 +219,11 @@ export default function App() {
           pct,
         });
       } else if (msg.type === "ready") {
-        setOpfsState({ status: "ready", cachedArtifacts: msg.cachedArtifacts });
+        setOpfsState({
+          status: "ready",
+          cachedArtifacts: msg.cachedArtifacts,
+          updateError: msg.updateError,
+        });
         opfs.terminate();
       } else if (msg.type === "error") {
         setOpfsState({ status: "error", message: msg.message });
@@ -1162,6 +1166,11 @@ export default function App() {
           )}
           {opfsState.status === "ready" && (
             <span className="status-pill status-ready">OPFS Cached</span>
+          )}
+          {opfsState.status === "ready" && opfsState.updateError && (
+            <span className="status-pill status-offline" role="status" title={opfsState.updateError}>
+              Image update failed, using the previous version. Reload to retry.
+            </span>
           )}
           {opfsState.status === "error" && (
             <span className="status-pill status-error" title={opfsState.message}>

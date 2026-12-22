@@ -4,12 +4,13 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { buildUploadFrame } from "../src/lib/upload-frame.ts";
 import { uploadReadyCommand, waitForUploadReceiver } from "../src/lib/upload-ready.ts";
+import { openDiskFile } from "./node-file-reader.mjs";
+import { OUT_DIR } from "./vm-harness.mjs";
 import { resolve } from "node:path";
 import { V86 } from "../src/vendor/v64/libv86.mjs";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const V64_DIR = resolve(ROOT, "src/vendor/v64");
-const OUT_DIR = resolve(import.meta.dirname, "out");
 function toArrayBuffer(buf) {
   return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
 }
@@ -25,7 +26,7 @@ test("TLS 01 uploads after restoring the base snapshot", { timeout: 45000 }, asy
     memory_size: 384 * 1024 * 1024,
     bios: { buffer: toArrayBuffer(readFileSync(resolve(V64_DIR, "bios/seabios.bin"))) },
     vga_bios: { buffer: toArrayBuffer(readFileSync(resolve(V64_DIR, "bios/vgabios.bin"))) },
-    hda: { buffer: toArrayBuffer(readFileSync(resolve(OUT_DIR, "rootfs.img"))) },
+    hda: { buffer: await openDiskFile(resolve(OUT_DIR, "rootfs.img")), async: true },
     initial_state: { buffer: toArrayBuffer(readFileSync(resolve(OUT_DIR, "base.state"))) },
     uart1: true,
     uart2: true,

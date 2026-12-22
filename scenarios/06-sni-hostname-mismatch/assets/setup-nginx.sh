@@ -33,7 +33,25 @@ openssl x509 -req -in /tmp/api.csr \
   -CA /opt/lab/certs/ca.crt -CAkey /opt/lab/certs/ca.key -CAcreateserial \
   -out /etc/nginx/certs/api.crt -days 365 -extfile /tmp/api.ext 2>/dev/null
 
-printf "FLAG{sni_selects_the_right_cert}\n" > /srv/flag.txt
+# /flag is answered by a small checker that releases the flag only while strict
+# verification of https://api.lab.local/ succeeds, so reading files on this node or
+# using `curl -k` does not skip the exercise.
+cat > /usr/local/sbin/flag-gate <<'GATE'
+#!/bin/sh
+cr=$(printf '\r')
+while IFS= read -r line; do [ -n "${line%"$cr"}" ] || break; done
+if env -u SSLKEYLOGFILE curl -s -o /dev/null --max-time 5 --cacert /opt/lab/certs/ca.crt \
+  --resolve api.lab.local:443:127.0.0.1 https://api.lab.local/; then
+  status="200 OK"
+  body=$(printf %s RkxBR3tzbmlfc2VsZWN0c190aGVfcmlnaHRfY2VydH0= | base64 -d)
+else
+  status="403 Forbidden"
+  body="flag withheld: https://api.lab.local/ still fails strict certificate verification"
+fi
+printf 'HTTP/1.0 %s\r\nContent-Type: text/plain\r\n\r\n%s\n' "$status" "$body"
+GATE
+chmod 700 /usr/local/sbin/flag-gate
+socat TCP-LISTEN:9000,bind=127.0.0.1,reuseaddr,fork EXEC:/usr/local/sbin/flag-gate >/dev/null 2>&1 &
 
 cat > /etc/nginx/nginx.conf <<'EOF'
 worker_processes 1;
@@ -41,6 +59,9 @@ events {
   worker_connections 256;
 }
 http {
+  # nginx defaults to 32 on this guest CPU, which is too small for these names.
+  server_names_hash_bucket_size 64;
+
   server {
     listen 443 ssl default_server;
     server_name portal.lab.local;
@@ -65,8 +86,7 @@ http {
     ssl_certificate_key /etc/nginx/certs/api.key;
 
     location = /flag {
-      default_type text/plain;
-      alias /srv/flag.txt;
+      proxy_pass http://127.0.0.1:9000;
     }
 
     location / {

@@ -24,6 +24,12 @@ export interface ChallengeNodeSpec {
   role: "linux" | "nginx" | "jvm";
   ip: string;
   vlanId: number;
+  /**
+   * Guest commands this node's setup, probe or walkthrough needs. Checked right
+   * after boot, so an older cached VM image is reported as such instead of
+   * failing halfway through setup.
+   */
+  requires?: string[];
   terminalLocked?: boolean;
   impairment?: Partial<LinkImpairment>;
   uploads?: ChallengeAssetUpload[];

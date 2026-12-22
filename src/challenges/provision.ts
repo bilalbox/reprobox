@@ -136,6 +136,32 @@ export function describeProbe(probe: ChallengeReadinessProbe): string {
   return probe.kind === "tcp-listen" ? `port ${probe.port} listening` : `${probe.url} answering`;
 }
 
+// --- Image requirements ---------------------------------------------------------
+
+const COMMAND_NAME = /^[a-z0-9][a-z0-9._+-]{0,31}$/;
+/** Keeps positions well below the shell's own 126+ exit statuses. */
+const MAX_REQUIRES = 32;
+
+export function validateRequires(requires: unknown): string[] {
+  if (!Array.isArray(requires) || requires.length === 0) return ["requires must be a non-empty array"];
+  const problems: string[] = [];
+  if (requires.length > MAX_REQUIRES) problems.push(`requires lists more than ${MAX_REQUIRES} commands`);
+  for (const name of requires) {
+    if (typeof name !== "string" || !COMMAND_NAME.test(name)) problems.push(`invalid command name ${String(name)}`);
+  }
+  return problems;
+}
+
+/**
+ * Exits 0 when every command exists in the guest, otherwise with the 1-based
+ * position of the first missing one. Runs in a subshell.
+ */
+export function renderRequireCommand(requires: readonly string[]): string {
+  const problems = validateRequires(requires);
+  if (problems.length) throw new Error(`Invalid requirements: ${problems.join("; ")}`);
+  return `( i=1; for c in ${requires.join(" ")}; do command -v "$c" >/dev/null 2>&1 || exit $i; i=$((i+1)); done )`;
+}
+
 /** Interface bring-up for a challenge node, same renderer as the Sandbox. */
 export function challengeInterfaceCommand(node: ChallengeNodeSpec): string {
   return renderInterfaceCommand({ iface: ifaceForVlan(node.vlanId), vlanId: node.vlanId, ip: node.ip });
@@ -180,6 +206,7 @@ export interface ProvisionProgress {
 
 export interface ProvisionTimeouts {
   bootMs: number;
+  requireMs: number;
   uploadMs: number;
   setupMs: number;
   /** Added to a probe's own deadline for the coordinator's wait. */
@@ -188,6 +215,7 @@ export interface ProvisionTimeouts {
 
 export const DEFAULT_TIMEOUTS: ProvisionTimeouts = {
   bootMs: 180_000,
+  requireMs: 30_000,
   uploadMs: 150_000,
   setupMs: 90_000,
   probeSlackMs: 20_000,
@@ -322,7 +350,8 @@ export function provisionRun(opts: ProvisionOptions): Promise<void> {
       }
     };
 
-    const runPhase = async (nodeId: string, phase: ProvisionPhase, label: string, command: string, ms: number) => {
+    /** Runs one marked guest command and returns its exit status. */
+    const runForStatus = async (nodeId: string, phase: string, label: string, command: string, ms: number) => {
       const id = phaseId(runId, nodeId, phase, ++seq);
       const done = waitFor(nodeId, label, ms, (ev) => {
         if (ev.type === "phase-done" && ev.id === id) return { ok: true as const, status: ev.status };
@@ -332,7 +361,12 @@ export function provisionRun(opts: ProvisionOptions): Promise<void> {
       post(nodeId, { type: "run-phase", id, command, timeoutMs: ms });
       const result = await done;
       if (!result.ok) throw new Error(`${nodeId}: ${label} failed: ${result.message}`);
-      if (result.status !== 0) throw new Error(`${nodeId}: ${label} exited with status ${result.status}`);
+      return result.status;
+    };
+
+    const runPhase = async (nodeId: string, phase: ProvisionPhase, label: string, command: string, ms: number) => {
+      const status = await runForStatus(nodeId, phase, label, command, ms);
+      if (status !== 0) throw new Error(`${nodeId}: ${label} exited with status ${status}`);
     };
 
     const provisionNode = async (node: ChallengeNodeSpec) => {
@@ -357,6 +391,23 @@ export function provisionRun(opts: ProvisionOptions): Promise<void> {
       const boot = await acked;
       if (!boot.ok) throw new Error(`${node.id}: boot failed: ${boot.message}`);
       if (boot.status !== 0) throw new Error(`${node.id}: bootstrap exited with status ${boot.status}`);
+
+      if (node.requires?.length) {
+        const status = await runForStatus(
+          node.id,
+          "require",
+          "image check",
+          renderRequireCommand(node.requires),
+          timeouts.requireMs,
+        );
+        if (status !== 0) {
+          const missing = node.requires[status - 1] ?? "a required command";
+          throw new Error(
+            `${node.id}: this level needs "${missing}", which the cached VM image does not include. ` +
+              "Reconnect and reload the page to update the image.",
+          );
+        }
+      }
 
       for (const upload of uploads) {
         progress(node.id, "upload", `Uploading ${upload.asset} → ${node.id}...`);

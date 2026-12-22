@@ -2,7 +2,7 @@ import { uploadReadyCommand, waitForUploadReceiver } from "../lib/upload-ready.t
 import { V86 } from "../vendor/v64/libv86.mjs";
 import { MAX_UPLOAD_BYTES, buildUploadFrame } from "../lib/upload-frame.ts";
 import { SerialInputGate, joinShellCommands } from "../flex/interfaces.ts";
-import { readActivePair, type LockManagerLike } from "../lib/artifact-store.ts";
+import { openActivePair, type LockManagerLike } from "../lib/artifact-store.ts";
 import { PhaseOutputParser, renderPhaseCommand, type PhaseEnd } from "../challenges/provision.ts";
 
 export interface NodeTelemetry {
@@ -82,7 +82,8 @@ const BOOTSTRAP_PHASE_TIMEOUT_MS = 60_000;
 let nodeId = "node-1";
 let emulator: InstanceType<typeof V86> | null = null;
 let switchPort: MessagePort | null = null;
-let cachedStateBuffer: ArrayBuffer | null = null;
+/** Snapshot on disk; read again for each reset rather than held in memory. */
+let stateFile: File | null = null;
 /** Queued once per boot/reset; flushed from emulator-started (also fires on restore). */
 let pendingBootstrap: { hostname?: string; initCommands?: string[]; ackId?: string } | null = null;
 let bootstrapTimer: ReturnType<typeof setTimeout> | null = null;
@@ -516,15 +517,17 @@ async function bootNode(msg: Extract<VmNodeRequest, { type: "boot" }>): Promise<
   postMessage({ type: "booting", nodeId } satisfies VmNodeEvent);
 
   bootStartedAt = performance.now();
-  // Both images come from one complete generation, read under the shared lock.
-  const [{ state: stateBuffer, rootfs: rootfsBuffer }] = await Promise.all([
-    readActivePair(
+  // Both images come from one complete generation, which stays locked for the
+  // life of this worker because the VM reads its disk from the file on demand.
+  const [pair] = await Promise.all([
+    openActivePair(
       await navigator.storage.getDirectory(),
       (navigator as Navigator & { locks?: LockManagerLike }).locks,
     ),
     ensureBochsVgaAdapter(),
   ]);
-  cachedStateBuffer = stateBuffer;
+  stateFile = pair.state;
+  const stateBuffer = await pair.state.arrayBuffer();
 
   // Queue before constructing the VM: initial_state restore fires emulator-started.
   holdInput = Boolean(msg.ackId);
@@ -546,8 +549,11 @@ async function bootNode(msg: Extract<VmNodeRequest, { type: "boot" }>): Promise<
     memory_size: 384 * 1024 * 1024,
     bios: { url: "/v64/bios/seabios.bin" },
     vga_bios: { url: "/v64/bios/vgabios.bin" },
-    hda: { buffer: rootfsBuffer },
-    initial_state: { buffer: stateBuffer.slice(0) },
+    // Supported by the emulator but missing from its type declarations. Guest
+    // writes go to a tmpfs overlay, so the image itself is never modified. The
+    // snapshot must be saved with the same backend (guest/build-snapshots.mjs).
+    hda: { buffer: pair.rootfs, async: true } as unknown as { buffer: ArrayBuffer },
+    initial_state: { buffer: stateBuffer },
     uart1: true,
     uart2: true,
     uart3: true,
@@ -577,7 +583,7 @@ async function bootNode(msg: Extract<VmNodeRequest, { type: "boot" }>): Promise<
 }
 
 async function resetNode(initCommands?: string[]): Promise<void> {
-  if (!emulator || !cachedStateBuffer) return;
+  if (!emulator || !stateFile) return;
   // Never let upload bytes race into the restored guest.
   uploadAbortGeneration++;
   uploadReject?.(new Error("Upload canceled by snapshot reset"));
@@ -585,7 +591,9 @@ async function resetNode(initCommands?: string[]): Promise<void> {
   bootStartedAt = performance.now();
   // Queue before restore: restore_state()+run() re-fires emulator-started, which flushes.
   queueBootstrap(undefined, initCommands, undefined, { dropHeldInput: true });
-  await emulator.restore_state(cachedStateBuffer.slice(0));
+  const state = await stateFile.arrayBuffer();
+  if (!emulator) return; // stopped while reading
+  await emulator.restore_state(state);
   emulator.run();
 }
 

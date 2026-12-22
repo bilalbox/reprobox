@@ -2,25 +2,26 @@ import { decompress } from "fzstd";
 import { MANIFEST_URL, artifactUrl } from "../lib/artifact-url.ts";
 import {
   IMAGE_FILES,
-  LEGACY_SIDECAR,
   LOCK_NAME,
   MANIFEST_KEYS,
+  OBSOLETE_OPFS_DIRS,
   OFFLINE_NO_IMAGES,
   OPFS_DIR,
   cleanupGenerations,
   commitGeneration,
   findActiveGeneration,
   getLabDir,
+  listGenerationNames,
   nextGenerationName,
   recordMatchesManifest,
   removeEntryQuietly,
+  removeGenerationIfUnused,
   requireLocks,
   sha256Hex,
   validateManifest,
   writeFileFully,
   type ArtifactEntry,
   type ArtifactManifest,
-  type ImageFile,
   type LockManagerLike,
   type RecordPayload,
 } from "../lib/artifact-store.ts";
@@ -39,7 +40,12 @@ export type OpfsStoreEvent =
       loadedBytes: number;
       totalBytes: number;
     }
-  | { type: "ready"; cachedArtifacts: string[] }
+  | {
+      type: "ready";
+      cachedArtifacts: string[];
+      /** Set when a newer release could not be installed and the previous images are used. */
+      updateError?: string;
+    }
   | { type: "cleared" }
   | { type: "error"; message: string };
 
@@ -115,45 +121,6 @@ async function fetchVerified(key: string, meta: ArtifactEntry, target: string): 
   throw new Error(`SHA-256 mismatch for ${key}: expected ${meta.sha256}, got ${digest}`);
 }
 
-/**
- * Moves legacy flat-layout images into a new generation when both sidecars
- * match this manifest and both raw lengths match. Returns false to re-fetch.
- */
-async function promoteLegacy(
-  labDir: FileSystemDirectoryHandle,
-  manifest: ArtifactManifest,
-): Promise<boolean> {
-  const handles: Partial<Record<ImageFile, FileSystemFileHandle>> = {};
-  for (const file of IMAGE_FILES) {
-    const entry = manifest.artifacts[MANIFEST_KEYS[file]];
-    try {
-      const sidecar = await (await labDir.getFileHandle(LEGACY_SIDECAR(file))).getFile();
-      if ((await sidecar.text()).trim() !== entry.sha256) return false;
-      const handle = await labDir.getFileHandle(file);
-      if ((await handle.getFile()).size !== entry.uncompressedBytes) return false;
-      if (typeof (handle as FileSystemFileHandle & { move?: unknown }).move !== "function") return false;
-      handles[file] = handle;
-    } catch {
-      return false;
-    }
-  }
-  const { name, sequence } = await nextGenerationName(labDir);
-  const dir = await labDir.getDirectoryHandle(name, { create: true });
-  try {
-    for (const file of IMAGE_FILES) {
-      await (handles[file] as FileSystemFileHandle & {
-        move(dest: FileSystemDirectoryHandle): Promise<void>;
-      }).move(dir);
-    }
-    await commitGeneration(labDir, name, payloadFor(manifest, sequence));
-  } catch {
-    await removeEntryQuietly(labDir, name);
-    return false;
-  }
-  for (const file of IMAGE_FILES) await removeEntryQuietly(labDir, LEGACY_SIDECAR(file));
-  return true;
-}
-
 function payloadFor(manifest: ArtifactManifest, sequence: number): RecordPayload {
   const files = {} as RecordPayload["files"];
   for (const file of IMAGE_FILES) {
@@ -163,12 +130,9 @@ function payloadFor(manifest: ArtifactManifest, sequence: number): RecordPayload
   return { format: 1, sequence, files };
 }
 
-/** Superseded legacy flat-layout files (only our known names). */
-async function removeLegacy(labDir: FileSystemDirectoryHandle): Promise<void> {
-  for (const file of IMAGE_FILES) {
-    await removeEntryQuietly(labDir, file);
-    await removeEntryQuietly(labDir, LEGACY_SIDECAR(file));
-  }
+/** Frees the space of image formats this app cannot use. */
+async function removeObsolete(root: FileSystemDirectoryHandle): Promise<void> {
+  for (const name of OBSOLETE_OPFS_DIRS) await removeEntryQuietly(root, name);
 }
 
 const READY = { type: "ready", cachedArtifacts: [...IMAGE_FILES] } satisfies OpfsStoreEvent;
@@ -202,17 +166,13 @@ async function syncArtifacts(manifestUrl = MANIFEST_URL): Promise<void> {
 
     const active = await findActiveGeneration(labDir);
     if (active && recordMatchesManifest(active.record, manifest)) {
-      await cleanupGenerations(labDir, [active.name]);
+      await cleanupGenerations(labDir, locks(), [active.name]);
       postMessage(READY);
       return;
     }
 
-    if (!active && (await promoteLegacy(labDir, manifest))) {
-      const promoted = await findActiveGeneration(labDir);
-      await cleanupGenerations(labDir, promoted ? [promoted.name] : []);
-      postMessage(READY);
-      return;
-    }
+    // Before staging, so an old cache cannot use up the quota the new one needs.
+    await removeObsolete(root);
 
     // Stage both images in a fresh directory; the previous generation stays usable.
     const { name, sequence } = await nextGenerationName(labDir);
@@ -236,11 +196,16 @@ async function syncArtifacts(manifestUrl = MANIFEST_URL): Promise<void> {
     } catch (err) {
       // Clean only this attempt (e.g. on quota failure); never the last usable pair.
       await removeEntryQuietly(labDir, name);
-      throw err;
+      if (!active) throw err;
+      // The previous release still works, so a failed update must not block the app.
+      postMessage({
+        ...READY,
+        updateError: err instanceof Error ? err.message : String(err),
+      } satisfies OpfsStoreEvent);
+      return;
     }
 
-    await cleanupGenerations(labDir, [name]);
-    await removeLegacy(labDir);
+    await cleanupGenerations(labDir, locks(), [name]);
     postMessage(READY);
   });
 }
@@ -248,11 +213,19 @@ async function syncArtifacts(manifestUrl = MANIFEST_URL): Promise<void> {
 async function clearArtifacts(): Promise<void> {
   const root = await navigator.storage.getDirectory();
   await locks().request(LOCK_NAME, { mode: "exclusive" }, async () => {
+    await removeObsolete(root);
+    let labDir: FileSystemDirectoryHandle;
     try {
-      await root.removeEntry(OPFS_DIR, { recursive: true });
+      labDir = await getLabDir(root, false);
     } catch {
-      // Ignore if already absent
+      return; // already absent
     }
+    // Running VMs read their disk from OPFS: leave the generations they use.
+    let inUse = false;
+    for (const name of await listGenerationNames(labDir)) {
+      if (!(await removeGenerationIfUnused(labDir, locks(), name))) inUse = true;
+    }
+    if (!inUse) await removeEntryQuietly(root, OPFS_DIR);
   });
   postMessage({ type: "cleared" } satisfies OpfsStoreEvent);
 }

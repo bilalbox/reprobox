@@ -16,6 +16,7 @@
       "role": "jvm",
       "ip": "10.0.1.1/24",
       "vlanId": 1,
+      "requires": ["curl", "java", "jcmd", "jfr", "jps", "jstack"],
       "uploads": [
         { "asset": "metrics-service.jar", "destPath": "/tmp/challenge/metrics-service.jar" },
         { "asset": "setup-app.sh", "destPath": "/tmp/challenge/setup-app.sh" }

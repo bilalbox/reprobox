@@ -1,4 +1,14 @@
-FROM debian:stable-slim AS builder
+FROM debian:stable-slim@sha256:09afc6087a444deec19abd798c3329eb75ced50e45e37455e4fe638ef4bc84db AS builder
+
+# Inputs are pinned so a rebuild gives the same packages: the base image by digest
+# and apt by snapshot date. To update, bump both together and rerun the guest tests.
+ARG DEBIAN_SNAPSHOT=20261221T000000Z
+RUN rm -f /etc/apt/sources.list.d/* \
+    && for r in "debian stable" "debian stable-updates" "debian-security stable-security"; do \
+         set -- $r; \
+         echo "deb [check-valid-until=no] http://snapshot.debian.org/archive/$1/${DEBIAN_SNAPSHOT} $2 main"; \
+       done > /etc/apt/sources.list \
+    && printf 'Acquire::Retries "5";\n' > /etc/apt/apt.conf.d/80-retries
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -7,8 +17,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 ARG KERNEL_VERSION=6.12.11
+ARG KERNEL_SHA256=475172fdbd87a153f123a57952672e773bdb6daf5b58a417d1a5e419fcfeec49
 WORKDIR /build
 RUN curl -fsSL "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${KERNEL_VERSION}.tar.xz" -o linux.tar.xz \
+    && echo "${KERNEL_SHA256}  linux.tar.xz" | sha256sum -c - \
     && tar -xf linux.tar.xz \
     && mv "linux-${KERNEL_VERSION}" linux
 

@@ -4,7 +4,7 @@ An in-browser lab for Linux networking, TLS and JVM diagnostics. Each node is a 
 
 ## Workspaces
 
-- **Challenges** (the default) are prebuilt scenarios with a mission, hints and a flag to submit. They are defined in [`scenarios/`](scenarios/README.md); see `scenarios/README.md` for how to add one.
+- **Challenges** (the default) are prebuilt scenarios with a mission, hints and a flag to submit. Each level declares the guest commands it needs, so an outdated cached image is reported clearly. They are defined in [`scenarios/`](scenarios/README.md); see `scenarios/README.md` for how to add one.
 - **Sandbox** is a freeform canvas. Spawn Linux, JVM 21 and Nginx nodes and L2 switches, wire them, then impair, tap or disconnect links. You can upload files to a node and reset it to its base snapshot.
 
 See [`docs/adr/0003-workspaces.md`](docs/adr/0003-workspaces.md) for how the two relate.
@@ -25,7 +25,9 @@ All guest state is in memory. Nothing in a VM survives these actions:
 
 The guest runs Debian (`debian:stable-slim`) on an x86-64 kernel (`guest/kernel.config`), with a slim jlink JDK 21 runtime at `/opt/jdk-slim`. That runtime includes `java.instrument` and `java.logging` for the TLS key-log agent, plus `jdk.jcmd`, `jdk.jfr` and `jdk.attach` for diagnostics. A RAM snapshot (`base.state`) and a disk image (`rootfs.img`) are built together and always ship as a pair.
 
-The browser downloads the compressed images from the R2 bucket bound as `VM_IMAGES` through `worker/index.ts`. It verifies their SHA-256 against `artifacts/manifest.json`, decompresses them and stores them in OPFS. After that first visit, nodes boot offline.
+The browser downloads the compressed images from the R2 bucket bound as `VM_IMAGES` through `worker/index.ts`. It verifies their SHA-256 against `artifacts/v2/manifest.json`, decompresses them and stores them in OPFS. After that first visit, nodes boot offline. If a newer release cannot be downloaded or stored, the app keeps using the previous one and says so.
+
+VMs read their disk from OPFS on demand instead of copying it into memory. A release stays on disk while any tab has a VM using it.
 
 ## Development
 
@@ -39,6 +41,8 @@ npm test            # fast offline Node suite (tests/*.test.mjs), needs no guest
 npm run dev         # local dev server
 ```
 
+CI (`.github/workflows/ci.yml`) runs the build, typecheck and unit tests. It has no guest images, so run the guest tests locally before publishing an image or changing a scenario.
+
 ### Guest tests and images
 
 Guest images are build outputs and are ignored by git (`guest/out/`). To build them you need Docker on Linux amd64, plus `zstd` on the host or the builder's Docker fallback:
@@ -46,13 +50,19 @@ Guest images are build outputs and are ignored by git (`guest/out/`). To build t
 ```sh
 docker build -f guest/Dockerfile.kernel --output type=local,dest=guest/out guest
 docker build -f guest/Dockerfile.rootfs --output type=local,dest=guest/out guest
-node guest/build-snapshots.mjs   # boots headless, saves base.state, writes guest/out/artifacts/
+node guest/build-snapshots.mjs   # boots headless, saves base.state, writes guest/out/artifacts/v2/
 ```
 
-The paired, compressed upload set lands in `guest/out/artifacts/` (`manifest.json`, `base.state.zst` and `rootfs.img.zst`). Upload both images before publishing the manifest.
+The Dockerfiles pin their inputs: base images by digest, apt by snapshot date, and the kernel, TLS agent and emulator by checksum or commit.
+
+To keep the current images while building new ones, use another `dest` and set `GUEST_OUT_DIR` to it for `build-snapshots.mjs`.
+
+The paired, compressed upload set lands in `guest/out/artifacts/v2/` (`manifest.json`, `base.state.zst` and `rootfs.img.zst`). Upload it under the `v2/` key prefix, both images before the manifest.
+
+`v2` is `IMAGE_FORMAT` in `src/lib/artifact-url.ts`. Bump it when an already deployed app could not boot the new images, for example after changing the emulator or the disk options. Then publish the new prefix before deploying the app.
 
 ```sh
-npm run test:guest   # restores guest/out/base.state + rootfs.img headlessly, one VM at a time
+npm run test:guest   # boots guest/out headlessly and plays every challenge; four test files at a time, up to ~10 GB RAM
 ```
 
 Set `GUEST_OUT_DIR` to run the guest tests that use `guest/vm-harness.mjs` against images in another directory.
@@ -67,7 +77,7 @@ Set `GUEST_OUT_DIR` to run the guest tests that use `guest/vm-harness.mjs` again
 | `src/workers/opfs-store.ts`, `src/lib/artifact-store.ts` | Image download, verification and generation-based OPFS storage |
 | `src/flex/` | Sandbox segment allocation and guest interface commands |
 | `worker/index.ts` | Cloudflare Worker serving `/artifacts/*` from R2 |
-| `guest/` | Kernel, rootfs and snapshot builders, guest init, upload receiver, LabServer |
+| `guest/` | Kernel, rootfs and snapshot builders, guest init, upload receiver, LabServer; end-to-end challenge tests in `guest/challenges/` |
 | `scenarios/` | Challenge definitions and assets |
 | `docs/adr/` | Decision records |
 

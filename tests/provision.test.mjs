@@ -14,6 +14,7 @@ import {
   provisionRun,
   renderPhaseCommand,
   renderProbeCommand,
+  renderRequireCommand,
   validateProbe,
 } from "../src/challenges/provision.ts";
 
@@ -258,6 +259,41 @@ test("two nodes: ready only after the last probe; input released with a clear", 
   }
   assert.deepEqual([...new Set(r.progress.map((p) => p.phase))], ["boot", "upload", "setup", "probe"]);
   assertSettledClean(r);
+});
+
+test("the requirement command reports the first missing command", () => {
+  const status = (requires) => {
+    try {
+      execFileSync("sh", ["-c", renderRequireCommand(requires)], { stdio: "pipe" });
+      return 0;
+    } catch (err) {
+      return err.status;
+    }
+  };
+  assert.equal(status(["sh", "cat"]), 0);
+  assert.equal(status(["sh", "reprobox-missing", "reprobox-other"]), 2);
+  assert.throws(() => renderRequireCommand(["curl; reboot"]), /invalid command name/);
+});
+
+test("requirements are checked before uploads; an outdated image is named as the cause", async () => {
+  const node = { ...server, requires: ["nginx", "bird"] };
+  const ok = start([node]);
+  await ackBoot(ok.transport, "server");
+  assert.match(ok.transport.last("server", "run-phase").command, /for c in nginx bird;/);
+  assert.equal(ok.transport.fetches.length, 0, "nothing fetched before the check passes");
+  await finishPhase(ok.transport, "server");
+  assert.equal(ok.transport.fetches.length, 1);
+  ok.controller.abort();
+  ok.transport.fetches[0].resolve();
+  await tick();
+  assertSettledClean(ok);
+
+  const old = start([node]);
+  await ackBoot(old.transport, "server");
+  await finishPhase(old.transport, "server", 2);
+  assert.match(old.outcome().error.message, /server: this level needs "bird", which the cached VM image does not include/);
+  assert.equal(old.transport.fetches.length, 0);
+  assertSettledClean(old);
 });
 
 test("a worker failure during sibling setup settles once and stops progress", async () => {

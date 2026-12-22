@@ -16,6 +16,7 @@
       "role": "linux",
       "ip": "10.0.10.1/24",
       "vlanId": 10,
+      "requires": ["bird", "birdc", "curl", "ip", "sysctl"],
       "uploads": [
         { "asset": "setup-isp-edge.sh", "destPath": "/tmp/challenge/setup-isp-edge.sh" }
       ],
@@ -34,6 +35,7 @@
       "role": "nginx",
       "ip": "10.0.10.2/24",
       "vlanId": 10,
+      "requires": ["bird", "curl", "ip", "nginx"],
       "terminalLocked": true,
       "uploads": [
         { "asset": "setup-origin.sh", "destPath": "/tmp/challenge/setup-origin.sh" }
@@ -50,6 +52,7 @@
       "role": "nginx",
       "ip": "10.0.20.2/24",
       "vlanId": 20,
+      "requires": ["bird", "curl", "ip", "nginx"],
       "terminalLocked": true,
       "uploads": [
         { "asset": "setup-rogue.sh", "destPath": "/tmp/challenge/setup-rogue.sh" }

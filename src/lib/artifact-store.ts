@@ -2,20 +2,21 @@
 // VM worker.
 //
 // Layout under the origin-private root:
-//   net-jvm-lab-v1/
+//   net-jvm-lab-v2/                      <- one directory per IMAGE_FORMAT
 //     gen-<seq>-<nonce>/base.state
 //     gen-<seq>-<nonce>/rootfs.img
 //     gen-<seq>-<nonce>/complete.json   <- written last; makes the pair visible
-//     base.state, rootfs.img, *.sha256  <- legacy flat layout (read only for promotion)
 //
 // A generation is usable only when its completion record parses, its checksum
 // matches, and both files have exactly the recorded raw sizes. Size checks
 // detect truncation; they do not prove arbitrary raw content integrity (the
 // compressed SHA-256 was verified before decompression).
 
-import { isSha256Hex } from "./artifact-url.ts";
+import { IMAGE_FORMAT, isSha256Hex } from "./artifact-url.ts";
 
-export const OPFS_DIR = "net-jvm-lab-v1";
+export const OPFS_DIR = `net-jvm-lab-${IMAGE_FORMAT}`;
+/** Caches of earlier image formats, which this app cannot boot. */
+export const OBSOLETE_OPFS_DIRS = ["net-jvm-lab-v1"];
 export const LOCK_NAME = "net-jvm-lab-artifacts";
 export const RECORD_NAME = "complete.json";
 export const RECORD_FORMAT = 1;
@@ -63,8 +64,9 @@ export interface ActiveGeneration {
 export interface LockManagerLike {
   request<T>(
     name: string,
-    options: { mode: "shared" | "exclusive" },
-    callback: () => Promise<T>,
+    options: { mode: "shared" | "exclusive"; ifAvailable?: boolean },
+    /** Receives null when `ifAvailable` is set and the lock is held elsewhere. */
+    callback: (lock: unknown) => Promise<T>,
   ): Promise<T>;
 }
 
@@ -249,15 +251,41 @@ export async function getLabDir(
 export const OFFLINE_NO_IMAGES =
   "No verified VM images are cached in this browser. Reconnect to the network to download them.";
 
+/** Held shared by every VM reading a generation; cleanup skips generations in use. */
+export function generationLockName(generation: string): string {
+  return `${LOCK_NAME}/${generation}`;
+}
+
+export interface ActivePair {
+  state: File;
+  rootfs: File;
+  sequence: number;
+  /** Lets cleanup remove this generation. A terminated worker releases it implicitly. */
+  release(): void;
+}
+
+/** Takes the shared lock on a generation and keeps it until the returned function is called. */
+function holdGeneration(locks: LockManagerLike, generation: string): Promise<() => void> {
+  return new Promise((resolve, reject) => {
+    locks
+      .request(generationLockName(generation), { mode: "shared" }, () =>
+        new Promise<void>((release) => resolve(release)),
+      )
+      .catch(reject);
+  });
+}
+
 /**
- * Reads both images of the newest complete generation while holding the
- * shared lock, so a concurrent sync or cleanup cannot mix releases.
+ * Opens both images of the newest complete generation under the shared lock,
+ * so a concurrent sync or cleanup cannot mix releases. The images stay on disk:
+ * VMs read them on demand, so the generation remains locked until `release()`.
  */
-export async function readActivePair(
+export async function openActivePair(
   root: FileSystemDirectoryHandle,
-  locks: LockManagerLike | undefined,
-): Promise<{ state: ArrayBuffer; rootfs: ArrayBuffer; sequence: number }> {
-  return requireLocks(locks).request(LOCK_NAME, { mode: "shared" }, async () => {
+  lockManager: LockManagerLike | undefined,
+): Promise<ActivePair> {
+  const locks = requireLocks(lockManager);
+  return locks.request(LOCK_NAME, { mode: "shared" }, async () => {
     let labDir: FileSystemDirectoryHandle;
     try {
       labDir = await getLabDir(root, false);
@@ -266,13 +294,19 @@ export async function readActivePair(
     }
     const gen = await findActiveGeneration(labDir);
     if (!gen) throw new Error(OFFLINE_NO_IMAGES);
-    const [state, rootfs] = await Promise.all(
-      IMAGE_FILES.map(async (file) => (await (await gen.dir.getFileHandle(file)).getFile()).arrayBuffer()),
-    );
-    if (state.byteLength !== gen.record.files["base.state"].bytes || rootfs.byteLength !== gen.record.files["rootfs.img"].bytes) {
-      throw new Error("Cached VM images changed while reading; reload to retry.");
+    const release = await holdGeneration(locks, gen.name);
+    try {
+      const [state, rootfs] = await Promise.all(
+        IMAGE_FILES.map(async (file) => (await gen.dir.getFileHandle(file)).getFile()),
+      );
+      if (state.size !== gen.record.files["base.state"].bytes || rootfs.size !== gen.record.files["rootfs.img"].bytes) {
+        throw new Error("Cached VM images changed while reading; reload to retry.");
+      }
+      return { state, rootfs, sequence: gen.record.sequence, release };
+    } catch (err) {
+      release();
+      throw err;
     }
-    return { state, rootfs, sequence: gen.record.sequence };
   });
 }
 
@@ -324,13 +358,27 @@ export async function removeEntryQuietly(dir: FileSystemDirectoryHandle, name: s
   }
 }
 
+/** Removes a generation unless a VM in any tab still reads it; returns whether it is gone. */
+export async function removeGenerationIfUnused(
+  labDir: FileSystemDirectoryHandle,
+  locks: LockManagerLike,
+  name: string,
+): Promise<boolean> {
+  return locks.request(generationLockName(name), { mode: "exclusive", ifAvailable: true }, async (lock) => {
+    if (!lock) return false;
+    await removeEntryQuietly(labDir, name);
+    return true;
+  });
+}
+
 /**
  * Removes abandoned staging directories and complete generations beyond the
- * retention limit. Only our own `gen-*` names are touched. Call under the
- * exclusive lock.
+ * retention limit. Generations in use are left for a later sync. Only our own
+ * `gen-*` names are touched. Call under the exclusive lock.
  */
 export async function cleanupGenerations(
   labDir: FileSystemDirectoryHandle,
+  locks: LockManagerLike,
   keep: readonly string[],
 ): Promise<void> {
   let complete = 0;
@@ -344,8 +392,6 @@ export async function cleanupGenerations(
       complete++;
       continue;
     }
-    await removeEntryQuietly(labDir, name);
+    await removeGenerationIfUnused(labDir, locks, name);
   }
 }
-
-export const LEGACY_SIDECAR = (file: ImageFile) => `${file}.sha256`;

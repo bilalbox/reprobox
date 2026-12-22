@@ -3,11 +3,16 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { V86 } from "../src/vendor/v64/libv86.mjs";
+import { IMAGE_FORMAT } from "../src/lib/artifact-url.ts";
+import { openDiskFile } from "./node-file-reader.mjs";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const V64_DIR = resolve(ROOT, "src/vendor/v64");
-const OUT_DIR = resolve(import.meta.dirname, "out");
-const ARTIFACTS_DIR = resolve(OUT_DIR, "artifacts");
+const OUT_DIR = process.env.GUEST_OUT_DIR
+  ? resolve(process.env.GUEST_OUT_DIR)
+  : resolve(import.meta.dirname, "out");
+// Mirrors the R2 keys: artifacts/<format>/manifest.json and so on.
+const ARTIFACTS_DIR = resolve(OUT_DIR, "artifacts", IMAGE_FORMAT);
 mkdirSync(ARTIFACTS_DIR, { recursive: true });
 
 function toArrayBuffer(buf) {
@@ -22,7 +27,7 @@ function sha256File(path) {
 
 function compressZstd(srcPath, dstPath) {
   try {
-    execFileSync("zstd", ["-q", "-f", "-19", srcPath, "-o", dstPath], {
+    execFileSync("zstd", ["-q", "-f", "-T0", "-19", srcPath, "-o", dstPath], {
       stdio: "inherit",
     });
   } catch {
@@ -39,7 +44,7 @@ function compressZstd(srcPath, dstPath) {
         "debian:stable-slim",
         "sh",
         "-c",
-        `apt-get update -qq && apt-get install -y -qq zstd >/dev/null && zstd -q -f -9 /work/${srcName} -o /work/artifacts/${dstName}`,
+        `apt-get update -qq && apt-get install -y -qq zstd >/dev/null && zstd -q -f -T0 -9 /work/${srcName} -o /work/artifacts/${IMAGE_FORMAT}/${dstName}`,
       ],
       { stdio: "inherit" },
     );
@@ -62,7 +67,9 @@ async function buildBaseSnapshot() {
     vga_bios: { buffer: toArrayBuffer(readFileSync(resolve(V64_DIR, "bios/vgabios.bin"))) },
     bzimage: { buffer: toArrayBuffer(readFileSync(resolve(OUT_DIR, "bzImage"))) },
     initrd: { buffer: toArrayBuffer(readFileSync(resolve(OUT_DIR, "initramfs.cpio.gz"))) },
-    hda: { buffer: toArrayBuffer(readFileSync(resolve(OUT_DIR, "rootfs.img"))) },
+    // Must match the app's disk backend. An in-memory disk would also embed a
+    // full copy of the image in base.state.
+    hda: { buffer: await openDiskFile(resolve(OUT_DIR, "rootfs.img")), async: true },
     cmdline: "console=ttyS0 root=/dev/sda ro quiet",
     uart1: true,
     uart2: true,
