@@ -1,4 +1,4 @@
-# Reprobox (net-jvm-lab)
+# Reprobox
 
 An in-browser lab for Linux networking, TLS and JVM diagnostics. Each node is a full x86-64 Linux VM running in [v86](https://github.com/copy/v86) in its own Web Worker. Nodes are wired through a virtual L2 switch that can impair links and captures traffic to PCAPNG, including TLS key material for decryption in Wireshark.
 
@@ -80,8 +80,3 @@ Set `GUEST_OUT_DIR` to run the guest tests that use `guest/vm-harness.mjs` again
 | `guest/` | Kernel, rootfs and snapshot builders, guest init, upload receiver, LabServer; end-to-end challenge tests in `guest/challenges/` |
 | `scenarios/` | Challenge definitions and assets |
 | `docs/adr/` | Decision records |
-
-## Other material
-
-- [`local-only-alternative.md`](local-only-alternative.md) is the original design proposal. It is kept for history and is out of date in places.
-- `flyio-spike/` is a separate, earlier server-side experiment. The browser app does not use it.

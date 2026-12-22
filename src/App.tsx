@@ -197,7 +197,7 @@ export default function App() {
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
         a.href = url;
-        a.download = `net-jvm-lab-${Date.now()}.pcapng`;
+        a.download = `reprobox-${Date.now()}.pcapng`;
         a.click();
         URL.revokeObjectURL(url);
       }
@@ -1154,7 +1154,7 @@ export default function App() {
       <header className="topbar">
         <div className="brand">
           <span className="dot" />
-          <strong>net-jvm-lab</strong>
+          <strong>Reprobox</strong>
           <span className="badge">x86_64 · v64</span>
           <span className={`status-pill ${online ? "status-ready" : "status-offline"}`}>
             {online ? "Online" : "Offline Mode"}
